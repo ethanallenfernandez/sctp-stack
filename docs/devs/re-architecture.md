@@ -2,18 +2,20 @@
 
 Status: **proposed**. Branch: `re-architect`.
 
-This spec moves the protocol logic out of `SCTP_Socket` into two sans-IO
-modules: a `Handshake` that runs association setup, and an `Association` that
-exists only once setup has completed. The public API in
-`include/sctp/socket.hpp` stays the same, and so does the behaviour on the wire.
+This spec moves the protocol logic out of `SCTP_Socket` into a sans-IO core
+made of two parts: a stateless `Responder` that answers association setup
+before any state exists (§5.1), and an `Association` that is the TCB, from
+COOKIE_WAIT until it closes. The public API in `include/sctp/socket.hpp` stays
+the same, and so does the behaviour on the wire.
 
 - [Problem](#problem)
 - [Goals and non-goals](#goals-and-non-goals)
 - [Target architecture](#target-architecture)
 - [The endpoint](#the-endpoint)
-- [The handshake](#the-handshake)
+- [The responder](#the-responder)
 - [The association](#the-association)
-- [The state machine](#the-state-machine)
+- [Association setup](#association-setup)
+- [State and closing](#state-and-closing)
 - [Components](#components)
 - [Timers](#timers)
 - [Transmission](#transmission)
@@ -42,9 +44,9 @@ exists only once setup has completed. The public API in
    logic.
 4. **State transitions are scattered.** `state =` is written in the handlers, the
    timers, the API and `do_next_shutdown_step`.
-5. **Association setup is tangled into the TCB.** The initiator's COOKIE_WAIT /
-   COOKIE_ECHOED TCB, the §5.2 collision cases, and the restart that resets a
-   TCB in place all live in the same handlers as established-association logic.
+5. **Setup is tangled with the endpoint.** Cookie signing, the §5.2 collision
+   cases and a restart that resets a TCB in place all run inside `SCTP_Socket`
+   with direct access to its maps and queues.
 6. **Workarounds that exist only because of 2–5.** Examples:
    `remove_retransmissions_of_type`, `requeue_bundled_sack`, the
    `thread_local inbound_datagram`, and the `Deliverable retry` stored inside
@@ -56,14 +58,16 @@ Goals:
 
 - A change to one RFC concern touches one file, plus `association.cpp` only if
   the data passed between components changes.
-- No `Association` exists before a handshake completes. The responder allocates
-  nothing before a valid COOKIE ECHO (§5.1).
-- The state machine is the only code that changes an association's state. It
-  works out the next state from facts already recorded, with no event construct.
-- The handshake and the association perform no I/O: no sockets, queues, mutexes
-  or clock reads.
+- The responder holds no per-peer state and allocates nothing before a valid
+  COOKIE ECHO (§5.1). The initiator's TCB is an `Association` in COOKIE_WAIT
+  (§4).
+- `Association::advance` is the only code that changes an association's state.
+  It works out the next state from facts already recorded, with no event
+  construct.
+- The core (responder and association) performs no I/O: no sockets, queues,
+  mutexes or clock reads.
 - Behaviour on the wire is identical before and after, shown by the existing
-  test suite passing at every migration step. The single accepted deviation is
+  test suite passing at every migration step. The accepted deviations are
   listed in [Decisions](#decisions).
 
 Non-goals:
@@ -77,8 +81,8 @@ Non-goals:
 
 ## Target architecture
 
-The architecture is drawn twice over the same five layers, once for each half
-of the round trip. Layer 1 is at the top of both.
+Five layers, drawn once for each half of the round trip. Layer 1 is at the top
+of both.
 
 **Down: sending and control**
 
@@ -97,12 +101,12 @@ flowchart TB
     end
 
     subgraph L3["3 · Protocol core (sans-IO)"]
-        HSK["Handshake<br/>responder · initiations · §5.2"]
-        ASC["Association<br/>State_Machine · Paths · Sender · Receiver"]
+        RSP["Responder<br/>stateless · INIT · cookies"]
+        ASC["Association<br/>setup · shutdown · Paths · Sender · Receiver"]
     end
 
     subgraph L4["4 · Event loop"]
-        GLUE["live · apply · collect · retire"]
+        GLUE["live · open · collect · retire"]
         TX["Outbound<br/>orphans, then poll_transmit()<br/>round-robin, sendto, on_sent"]
     end
 
@@ -114,13 +118,12 @@ flowchart TB
     ULP -- "associate / shutdown / abort / ..." --> CTRL
     SEND -- "lock, submit, wake" --> LOCK
     CTRL -- "lock, call, wake" --> LOCK
-    LOCK -- "initiate, shutdown, abort, ..." --> HSK
-    LOCK -- "submit, shutdown, abort, ..." --> ASC
+    LOCK -- "construct, submit, shutdown, abort, ..." --> ASC
     RQ -- "unread count (on_read)" --> ASC
-    HSK -- "Handshake_Result" --> GLUE
     ASC -- "closing" --> GLUE
     ASC -- "poll_transmit" --> TX
-    GLUE -- "replies, farewells (orphans)" --> TX
+    RSP -- "INIT ACK, Stale Cookie ERROR (orphans)" --> TX
+    GLUE -- "farewells (orphans)" --> TX
     TX -- "sendto" --> NET
 
     classDef loop fill:#e8f4ea,stroke:#3a7d44,color:#1a1a1a
@@ -146,8 +149,8 @@ flowchart BT
     end
 
     subgraph L3["3 · Protocol core (sans-IO)"]
-        HSK["Handshake<br/>responder · initiations · §5.2"]
-        ASC["Association<br/>State_Machine · Paths · Sender · Receiver"]
+        RSP["Responder<br/>stateless · INIT · cookies"]
+        ASC["Association<br/>setup · shutdown · Paths · Sender · Receiver"]
     end
 
     subgraph L4["4 · Event loop"]
@@ -160,12 +163,10 @@ flowchart BT
     end
 
     NET -- "datagrams, ICMP" --> DMX
-    DMX -- "INIT, COOKIE ECHO,<br/>packets for an initiation" --> HSK
-    DMX -- "receive, on_packet_too_big" --> ASC
-    TMO -- "on_timeout" --> HSK
+    DMX -- "INIT, COOKIE ECHO" --> RSP
+    DMX -- "receive, on_init, on_packet_too_big" --> ASC
     TMO -- "on_timeout" --> ASC
-    HSK -. "Birth → construct / adopt (apply)" .-> ASC
-    HSK -- "COMM_UP, RESTART,<br/>CANT_STR_ASSOC (apply)" --> NQ
+    RSP -. "opened cookie → construct (open)" .-> ASC
     ASC -- "deliveries (collect)" --> RQ
     ASC -- "notifications (collect)" --> NQ
     RQ -- "read" --> RECV
@@ -179,118 +180,68 @@ flowchart BT
     class RQ,NQ queue
 ```
 
-Every edge in each diagram points the same way, so the layout engine keeps the
-layers in order.
-
-| # | Layer | Runs on | Moves data between |
+| # | Layer | Runs on | Holds |
 |---|---|---|---|
-| 1 | **Public API**: the `sctp_*` calls | application threads | the ULP and layer 2 |
-| 2 | **Thread crossing**: `associations_mutex`, `Receive_Queue`, `Notification_Queue` | shared between both sides | layers 1 and 3 |
-| 3 | **Protocol core**: `Handshake` and `Association`, side by side, sans-IO | the loop thread, or an application thread holding the lock | layers 2 and 4 |
-| 4 | **Event loop**: Inbound, Timeouts, Outbound, and the glue (`live`, `apply`, `collect`, `retire`) | the loop thread | layers 3 and 5 |
-| 5 | **I/O**: the UDP sockets | the loop thread | layer 4 and the network |
+| 1 | **Public API**: the `sctp_*` calls | application threads | nothing |
+| 2 | **Thread crossing**: `associations_mutex`, `Receive_Queue`, `Notification_Queue` | shared by both sides | what one thread side hands the other |
+| 3 | **Protocol core**: `Responder` and every `Association`, sans-IO | the loop thread, or an application thread holding the lock | all protocol state |
+| 4 | **Event loop**: Inbound, Timeouts, Outbound, and the glue (`live`, `open`, `collect`, `retire`) | the loop thread | the association map, `peer_addresses`, `orphans` |
+| 5 | **I/O**: the UDP sockets | the loop thread | sockets |
 
-Data only ever moves between neighbouring layers. Calls do not follow the
-stack: the core never calls out, so layer 4 also carries the core's output up
-into layer 2 (`collect`), and the unread count from layer 2 down into the core
-(`on_read`). See
-[Data flow and call direction](#data-flow-and-call-direction).
+Two rules give the model:
 
-In code, layers 1, 2, 4 and 5 are the endpoint (`SCTP_Socket`), and layer 3 is
-two separate modules. These three code modules each depend only on the ones
-below them. "Below" means "is called by": the endpoint calls into the handshake
-and the association and polls them for output, and neither of them ever calls
-the endpoint. The endpoint wraps the core on both sides, which is why it appears
-as four of the five layers.
+1. **Data moves only between neighbouring layers.** A message goes down
+   1 → 2 → 3 → 4 → 5 and comes up 5 → 4 → 3 → 2 → 1. At any moment exactly one
+   layer owns it: the association, the packet in hand, the socket, or a queue.
+2. **The core is passive. It never calls anything; everything calls into it.**
+   The API calls in, holding the lock in layer 2, to send and control. The event
+   loop calls in for everything else, including the two places where data
+   crosses between layers 3 and 2: `collect` moves the core's output up into the
+   queues, and `on_read` hands the unread count down. In both cases the data
+   still crosses only neighbouring layers. The loop thread is simply the one
+   making the call.
+
+In code, layers 1, 2, 4 and 5 are the endpoint (`SCTP_Socket`, `src/endpoint/`)
+and layer 3 is `src/responder/` and `src/association/`.
 
 | Module | Knows about | Never knows about |
 |---|---|---|
 | **Endpoint** (`src/endpoint/`) | sockets, threads, locks, the clock, demux maps, the two queues, orphans | SCTP states, tags, TSNs, cwnd, which timers exist |
-| **Handshake** (`src/handshake/`) | INIT, INIT ACK, COOKIE ECHO, COOKIE ACK, cookie signing and verification, initiations, §5.2 | sockets, mutexes, queues, the clock, anything in an association beyond `Handshake_View` |
-| **Association** (`src/association/`) | everything RFC 9260 does once ESTABLISHED, up to closing | sockets, mutexes, queues, the clock, cookies, other associations |
+| **Responder** (`src/responder/`) | INIT validation, INIT ACK, cookie signing and verification | associations, sockets, mutexes, queues, the clock |
+| **Association** (`src/association/`) | everything RFC 9260 does from COOKIE_WAIT until closing | sockets, mutexes, queues, the clock, the cookie secret, other associations |
 
-The handshake may include `association/paths.hpp` and `association/tcb.hpp`
-(`TCB_Peer`), because initiations hold the same path and peer state an
-association starts from. The association never includes anything from
-`handshake/`.
+An association's INIT handler uses the responder to answer a colliding INIT
+(§5.2.1, §5.2.2), so `src/association/` may include `responder/responder.hpp`.
+The responder never includes anything from `association/`.
 
 ### Endpoint modules
 
-The endpoint is split by direction. Each module is a set of `SCTP_Socket`
-member functions in its own file. None of them holds protocol state.
+Each module is a set of `SCTP_Socket` member functions in its own file. None of
+them holds protocol state.
 
 | Module | File | Does | Calls into the core |
 |---|---|---|---|
-| Public API | `endpoint/api.cpp` | the `sctp_*` calls, lifecycle | `Association::submit` and the control methods on `live(key)` under the lock, `Handshake::initiate` |
-| Inbound | `endpoint/inbound.cpp` | `recvfrom`, checksum, parse, strip unknown chunks, key lookup, `route`, `answer_ootb`, ICMP errors | `Handshake::claims` / `receive`, `Association::receive` / `on_packet_too_big` |
-| Timeouts | `endpoint/event_loop.cpp` | the loop thread and the order of a pass, `poll()`, wakeup pair, the poll timeout as a minimum over every deadline and the send back-off time | `on_read` for keys read, `next_deadline` / `on_timeout` on the handshake and each association |
-| Outbound | `endpoint/outbound.cpp` | the send pass: orphans first, then round-robin over associations, `sendto`, back-off on failure | `Association::poll_transmit` / `on_sent`, `Handshake::on_sent` |
-| Glue | `endpoint/endpoint.cpp` | `live`, `apply`, `collect`, `retire`, `peer_addresses` upkeep | construction, `adopt`, `take_deliveries` / `take_notifications` / `closing` |
-
-The core never pushes into Outbound. Packets wait in the association
-(`control_`, the in-hand packet) or in `Handshake_Result::replies` until
-Outbound pulls them. This is what lets a failed `sendto` leave the packet in
-place to retry.
-
-### Data flow and call direction
-
-Two separate rules govern how the layers interact.
-
-**Data makes a round trip, one layer at a time.**
-
-```
-down:  API → submit / control call → Handshake / Association → Outbound → UDP
-up:    UDP → Inbound → Handshake / Association → collect → Receive_Queue / Notification_Queue → API
-```
-
-Every hop is between neighbouring layers, and at any moment exactly one of them
-owns a given message: the association, the packet in hand, the socket, or a
-queue.
-
-**Calls go one way: from the endpoint into the core.**
-
-| Direction | How |
-|---|---|
-| Data down | Outbound pulls with `poll_transmit` and the handshake's replies. The core never pushes. |
-| Data up | Inbound calls `receive` directly. `collect` takes the core's output with `take_deliveries` and `take_notifications`, once per pass. |
-| Feedback up (`sendto` result, ICMP PTB, send back-off) | Return values and endpoint calls: `on_sent` (or no call on failure), `on_packet_too_big`. Never queued. |
-| Application reads | The loop calls `on_read` with the unread count for each key read since the last pass. |
-| Time | Timeouts calls `on_timeout`. The core only reports `next_deadline`. |
-
-The handshake and the association are side by side in one layer, never stacked,
-and never call each other. The endpoint passes `Handshake_View` into the
-handshake and carries out its `Birth` through `apply`.
-
-**There is one thread crossing, between the public API and the endpoint.**
-
-| Crossing | Mechanism |
-|---|---|
-| Receive, notification | Their queues. The API never takes `associations_mutex`. |
-| Send | `associations_mutex` held briefly for `submit`. |
-| Control | `associations_mutex` held for a direct call on `live(key)`, or on the handshake. |
-
-Below that crossing everything runs on the loop thread and talks through direct
-calls. There are no queues between Inbound, Timeouts, Outbound and the core,
-because no thread boundary separates them. A queue there would only delay a call
-and cut the feedback the core needs from a send (see
-[decisions 1, 9 and 10](#decisions)). A batch of received datagrams (for example
-from `recvmmsg`) is a buffer within Inbound, not a layer.
-
-Send and control calls reach the core through the endpoint's lock, not through a
-queue, because their status is decided by the association's current state. The
-endpoint owns that lock as well as the queues, so these calls still only touch
-the next layer down.
+| Public API | `endpoint/api.cpp` | the `sctp_*` calls, lifecycle | constructs the association for `sctp_associate`; `submit` and the control methods on `live(key)` under the lock |
+| Inbound | `endpoint/inbound.cpp` | `recvfrom`, checksum, parse, port check, strip unknown chunks, key lookup, `route`, `answer_ootb`, ICMP errors | `Responder::open_cookie` / `answer_init`, `Association::receive` / `on_init` / `on_packet_too_big` |
+| Timeouts | `endpoint/event_loop.cpp` | the loop thread and the order of a pass, `poll()`, wakeup pair, the poll timeout | `on_read` for keys read, `next_deadline` / `on_timeout` on each association |
+| Outbound | `endpoint/outbound.cpp` | the send pass: orphans first, then round-robin over associations, `sendto`, back-off on failure | `start_transmission_opportunity`, `poll_transmit`, `on_sent` |
+| Glue | `endpoint/endpoint.cpp` | `live`, `open`, `collect`, `retire`, `peer_addresses` upkeep | construction, `take_*`, `closing` |
 
 ### The public API
 
-| Side | Calls | Touches | Path |
-|---|---|---|---|
-| Send | `sctp_send_data` | `associations_mutex` briefly | Lock, `live(key)->submit(...)`, unlock, wake |
-| Receive | `sctp_recv_data`, `sctp_recv_data_from` | `Receive_Queue` | Reads a message. The queue records the key as read, and the read wakes the loop |
-| Notification | `sctp_recv_notification` | `Notification_Queue` | Dequeue |
-| Control | `sctp_associate` | `Handshake`, under `associations_mutex` | Allocate the key, `handshake.initiate`, apply the result |
-| Control | `sctp_shutdown`, `sctp_abort`, `sctp_change_heartbeat`, `sctp_request_heartbeat`, `sctp_set_primary` | an initiation or an association, under `associations_mutex` | The method on `live(key)`, or the handshake for an initiation, then wake |
-| Lifecycle | `sctp_bind(x)`, `sctp_run`, `sctp_close` | sockets, loop thread | `sctp_run` also configures the handshake; `sctp_close` waits up to `CLOSE_DRAIN_TIMEOUT` for orphans to go out |
+| Side | Calls | Path |
+|---|---|---|
+| Send | `sctp_send_data` | Lock, `live(key)->submit(...)`, unlock, wake |
+| Receive | `sctp_recv_data`, `sctp_recv_data_from` | Read `Receive_Queue`. The queue records the key as read, and the read wakes the loop |
+| Notification | `sctp_recv_notification` | Dequeue `Notification_Queue` |
+| Control | `sctp_associate` | Lock, allocate the key, construct an `Association` in COOKIE_WAIT, register its address, wake |
+| Control | `sctp_shutdown`, `sctp_abort`, `sctp_change_heartbeat`, `sctp_request_heartbeat`, `sctp_set_primary` | Lock, the method on `live(key)`, wake |
+| Lifecycle | `sctp_bind(x)`, `sctp_run`, `sctp_close` | `sctp_run` also configures the responder. `sctp_close` waits up to `CLOSE_DRAIN_TIMEOUT` for orphans to go out |
+
+Every status that depends on the association's state is returned by the
+association itself, under the same lock hold as the action. An association in
+COOKIE_WAIT or COOKIE_ECHOED returns `NOT_ESTABLISHED` from `submit` and
+`request_heartbeat`, as today.
 
 ---
 
@@ -300,8 +251,8 @@ the next layer down.
 
 ```cpp
 std::unordered_map<Association_Key, std::unique_ptr<Association>> associations;
-std::unordered_map<Peer_Key, Association_Key, Peer_Key_Hash> peer_addresses;  // initiations and associations
-Handshake handshake;                     // owns the initiations and the cookie secret
+std::unordered_map<Peer_Key, Association_Key, Peer_Key_Hash> peer_addresses;
+Responder responder;                     // owns the cookie secret
 std::deque<Deliverable> orphans;         // packets no association owns
 Receive_Queue receives;
 Notification_Queue notifications;
@@ -312,10 +263,10 @@ Notification_Queue notifications;
 `include/sctp/protocol/` to `src/association/`, together with `Association_State`,
 which nothing outside `src/` uses. `Association_Key` and `Peer_Key` stay public.
 
-An `Association_Key` is assigned once: by `sctp_associate`, or by the endpoint
-when a verified COOKIE ECHO creates an association with no key yet. It is kept
-when an initiation completes into an association and across a restart. The key
-is all the ULP ever sees.
+An `Association_Key` is assigned once: by `sctp_associate`, or by `open` when a
+verified COOKIE ECHO finds no association. It is kept across a restart and is
+given to the association at construction, which stamps it on its notifications
+and packets. The key is all the ULP ever sees.
 
 ### Reaching an association
 
@@ -329,33 +280,24 @@ Association* SCTP_Socket::live(Association_Key key) {
 ```
 
 Once `closing()` is set, an association is invisible to the endpoint until
-`collect` destroys it. The API gets `NO_ASSOCIATION`, the handshake gets no
-view, and a later packet in the same batch is answered as OOTB. That is the same
-as today, where the association is destroyed straight away. A closing
-association's `next_deadline()` is `nullopt`, so Timeouts skips it too.
+`retire` destroys it. The API gets `NO_ASSOCIATION`, and a later packet in the
+same batch is answered as OOTB, the same as today, where the association is
+destroyed straight away. A closing association's `next_deadline()` is
+`nullopt`, so Timeouts skips it too.
 
-### Sending
+### Creating and destroying
 
-`sctp_send_data` checks the message and hands it to the association in one call,
-under one lock hold, so it is exactly as atomic as today's call:
+Only the endpoint creates or destroys an association:
 
-```cpp
-Sctp_Status SCTP_Socket::sctp_send_data(const Association_Key& key, const std::vector<uint8_t>& data,
-                                        uint16_t stream, bool unordered, uint32_t ppid) {
-    std::lock_guard lock(associations_mutex);
-    Association* assoc = live(key);
-    if (assoc == nullptr) return handshake.has(key) ? Sctp_Status::NOT_ESTABLISHED : Sctp_Status::NO_ASSOCIATION;
-    Sctp_Status s = assoc->submit(stream, data, unordered, ppid);
-    if (s == Sctp_Status::OK) wake_event_loop();
-    return s;
-}
-```
+| Function | When | Does |
+|---|---|---|
+| `sctp_associate` | the ULP asks | allocates a key, constructs from `Initiate`, registers the address |
+| `open(key, cookie, opening, now)` | `route`, for a verified COOKIE ECHO with no live association, or a restart | allocates a key if none is given, constructs from the `State_Cookie` with `COMM_UP` or `RESTART`, registers the cookie's addresses |
+| `retire(key)` | `collect`, or `route` for a restart | flushes the association, puts its farewell (if any) on `orphans`, erases the `peer_addresses` entries that still point at its key, destroys it |
 
-`submit` returns `NOT_ESTABLISHED` / `SHUTTING_DOWN`, `EMPTY_MESSAGE`,
-`INVALID_STREAM` and `QUEUE_FULL` exactly as today. On `OK` it appends the
-message to `Sender`'s outbound messages and assigns its SSN, so SSNs follow
-acceptance order within a stream. This is what today's `sctp_send_data` does to
-`TCB_Send_Side::outbound`. There is no send queue.
+`retire` runs only on the loop thread. Its `Close` notification, and the
+abandoned partial delivery if there was one, arrive through the flush like any
+other output (see [Closing](#closing)).
 
 ### Collecting output
 
@@ -364,7 +306,10 @@ takes them, once per loop pass, after every input and before the send pass:
 
 ```cpp
 void SCTP_Socket::flush(Association_Key key, Association& assoc) {
-    for (Delivery& d : assoc.take_deliveries()) receives.push(key, std::move(d.bytes), d.complete, d.stream, d.ppid);
+    for (Delivery& d : assoc.take_deliveries()) {
+        if (d.abandon) receives.abandon_open(key);
+        else receives.push(key, std::move(d.bytes), d.complete, d.stream, d.ppid);
+    }
     for (Notification& n : assoc.take_notifications()) notifications.enqueue(std::move(n));
 }
 
@@ -378,70 +323,88 @@ void SCTP_Socket::collect() {
 }
 ```
 
-`retire(key)` flushes the association, takes its `closing()` (a silent
-`Close{}` for a restart), puts the farewell (if any) on `orphans`, emits the
-notification (if any), calls `receives.abandon_open(key)`, erases its
-`peer_addresses` entries, and destroys the association.
+This is the only way an association's output reaches a queue, and it applies to
+all output, including output from setup. A new association's COMM_UP sits in its
+own notifications, and its COOKIE ACK sits in its own `control_`, which
+`poll_transmit` returns first. `orphans` holds only what no association owns:
+the responder's replies, OOTB answers and farewells.
 
 Because `collect` runs before the send pass, a farewell leaves in the pass that
 closed the association, and deliveries reach `Receive_Queue` in the pass that
-made them. `collect` scans every association, as the deadline scan already
-does. If that ever shows up in a profile, a set of the keys touched this pass is
-the exact replacement.
-
-Output from a control call on an application thread waits in the association
-until the next pass, which the call's wake starts.
+made them. Output from a control call on an application thread waits in the
+association until the next pass, which the call's wake starts.
 
 ### The unread count
 
-`Receive_Queue` is the single source of truth for unread bytes. Reads stay
-lock-free and record the key read. At the start of each pass the loop calls
-`on_read(receives.buffered_bytes(key), now)` on `live(key)` for each key in
-`receives.take_read_keys()`. `Receiver` keeps the last count it was given plus
-the bytes it has delivered since. Reads after that count can only make it too
-high, so the advertised window is never too large. If the count has fallen, the
-association runs today's window-update check (`maybe_send_window_update`).
+`Receive_Queue` is the single source of truth for unread bytes. Reads never take
+`associations_mutex` and record the key read. At the start of each pass the loop
+calls `on_read(receives.buffered_bytes(key), now)` on `live(key)` for each key
+in `receives.take_read_keys()`. `Receiver` keeps the last count it was given
+plus the bytes it has delivered since. Reads after that count can only make it
+too high, so the advertised window is never too large. If the count has fallen,
+the association runs today's window-update check (`maybe_send_window_update`).
 
 ### Routing a datagram
 
-The endpoint checks the checksum, parses, and strips unknown chunks by their
-upper two type bits, collecting causes for the ones to report. It then looks up
-the key by source address, and by the addresses listed in an INIT. Today's
-`Inbound_Datagram` is kept, extended with what the demux learned:
+Inbound checks the checksum, parses, applies today's port and INIT checks from
+`validate_verification_tag`, and strips unknown chunks by their upper two type
+bits, collecting the causes to report. A lead COOKIE ECHO is opened before the
+lookup, because the association it names is found from the cookie's addresses,
+not the packet's source. What the demux learned travels with the packet:
 
 ```cpp
+struct Opened_Cookie {
+    State_Cookie cookie;
+    std::optional<uint32_t> staleness_us;   // set for a stale cookie
+};
+
 struct Inbound_Datagram {
     sockaddr_in src;
     in_addr local;
-    enum class Lead { NONE, INIT, COOKIE_ECHO } lead;
+    std::optional<Opened_Cookie> cookie;    // a lead COOKIE ECHO whose cookie verified
     std::vector<error_cause> unrecognized;
 };
 ```
 
 ```cpp
-void SCTP_Socket::route(SCTP_Packet pkt, const Inbound_Datagram& in, Association_Key key, Time now) {
-    if (handshake.claims(pkt, key)) {
-        Handshake_Result r = handshake.receive(pkt, in, key, view_of(key), now);
-        std::optional<size_t> rest = r.rest;
-        key = apply(key, std::move(r), now);   // replies, notifications, birth; returns the (possibly new) key
-        if (!rest) return;
-        pkt.chunks.erase(pkt.chunks.begin(), pkt.chunks.begin() + *rest);
+void SCTP_Socket::route(const SCTP_Packet& pkt, Inbound_Datagram& in, Time now) {
+    Association_Key key = lookup(pkt, in);   // by source address, then by the addresses an INIT lists
+    if (leads_with(pkt, COOKIE_ECHO)) {
+        in.cookie = responder.open_cookie(pkt, in, now);
+        if (!in.cookie) return;
+        key = association_at(cookie_key(in.cookie->cookie));
     }
-    if (Association* a = live(key)) return a->receive(pkt, in, now);
-    answer_ootb(pkt, in);
+    Association* a = live(key);
+    if (leads_with(pkt, INIT)) {
+        if (a) return a->on_init(pkt, in, responder, now);
+        if (auto reply = responder.answer_init(pkt, in, now)) orphans.push_back(std::move(*reply));
+        return;
+    }
+    if (in.cookie && !a) {
+        if (in.cookie->staleness_us) return orphans.push_back(stale_cookie_error(pkt, in));
+        std::tie(key, a) = open(std::nullopt, in.cookie->cookie, Assoc_Change_State::COMM_UP, now);
+    }
+    if (!a || !a->receive(pkt, in, now)) return answer_ootb(pkt, in);
+    if (const auto& c = a->closing(); c && c->restart) {
+        State_Cookie cookie = *c->restart;
+        retire(key);
+        std::tie(key, a) = open(key, cookie, Assoc_Change_State::RESTART, now);
+        a->receive(pkt, in, now);
+    }
+    register_addresses(key, a->take_new_addresses());
 }
 ```
 
-`view_of(key)` is `live(key)->handshake_view()`, or `nullopt`.
+A new or restarted association is handed the **whole** packet, COOKIE ECHO
+included. Its tags match the cookie's, so its COOKIE ECHO handler takes case D
+(§5.2.4) and queues the COOKIE ACK. The rest of the packet is then processed
+like any other, with DATA bundled behind the COOKIE ECHO SACKed immediately, as
+today. There is no "rest of the packet" hand-off.
 
-The association is always given the packet, even when the handshake consumed
-every chunk. This is what keeps today's behaviour around a handshake chunk:
-- `record_arrival` runs for a COOKIE ECHO-led packet but not an INIT-led one.
-- In SHUTDOWN_SENT, the error count is reset and T2 restarted for any packet.
-- DATA bundled behind a COOKIE ECHO is SACKed immediately.
-
-The association uses `in.lead` for each of these. It skips its own tag check when
-`lead != NONE`, because the handshake has already validated the packet.
+`receive` returns false only when §8.4 treats the packet as out of the blue for
+that association, for example a SHUTDOWN ACK in COOKIE_WAIT. `route` registers
+any addresses the association learned (from an INIT ACK or §5.2.4 B) straight
+away, so the next datagram in the batch finds it.
 
 ICMP PTB: find the association from the quoted packet, then
 `live(key)->on_packet_too_big(destination, size, quoted_tag, now)`.
@@ -449,318 +412,323 @@ ICMP PTB: find the association from the quoted packet, then
 ### One pass of the event loop
 
 1. `poll()` until a socket is readable, the wakeup pair fires, or the earliest
-   deadline arrives. That is the minimum of `handshake.next_deadline()`, every
-   `assoc->next_deadline()`, and the send back-off time.
+   deadline arrives: the minimum of every `assoc->next_deadline()` and the send
+   back-off time.
 2. For every key in `receives.take_read_keys()`: `on_read` on `live(key)`.
 3. Receive datagrams and ICMP errors, then `route` each.
-4. `handshake.on_timeout(now)`, then apply each result. For each live
-   association whose deadline has passed: `on_timeout(now)`.
+4. For each live association whose deadline has passed: `on_timeout(now)`.
 5. `collect()`.
 6. Send pass, as described in [Transmission](#transmission).
 
 ---
 
-## The handshake
+## The responder
 
-`Handshake` owns everything from the first INIT up to the point an association
-exists. It has two halves:
-
-- **Responder (stateless).** Answers an INIT with an INIT ACK carrying a signed
-  cookie, and verifies a COOKIE ECHO. Nothing is allocated until a cookie
-  verifies (§5.1).
-- **Initiator.** One `Initiation` per `sctp_associate`. The local ULP asked for
-  this state, so it is not a DoS vector, but it is still not an association.
+The responder answers what arrives before any TCB exists, and signs and opens
+cookies for everyone. It holds no per-peer state: its only members are its
+configuration and the cookie secret.
 
 ```cpp
-struct Initiation {
-    Association_State state;        // COOKIE_WAIT or COOKIE_ECHOED
-    TCB_Peer peer;                  // tags and tie-tags; tie-tags drawn at creation
-    Paths paths;                    // peer addresses, primary, heartbeat settings, RTO
-    uint32_t local_tsn;
-    SCTP_Packet held;               // the INIT, then the COOKIE ECHO, for T1
-    uint16_t retransmits;
-    uint8_t stale_cookie_retries;
-    std::optional<Time> t1;         // started by on_sent, as today
+struct Valid_Init {                 // a parsed INIT that passed validation
+    SCTP_Common_Header header;
+    init_chunk_value init;
+    std::vector<sockaddr_in> addresses;
+    std::vector<std::vector<uint8_t>> reported;   // unrecognized parameters to report
+    uint32_t lifespan_increment_ms;
 };
 
-struct Established {
-    TCB_Peer peer;
-    Paths paths;
-    uint32_t local_tsn, peer_tsn;
-    uint16_t out_streams, in_streams;
-    uint32_t peer_rwnd;
-    uint16_t local_port;
+struct Init_Tags {                  // what an existing TCB puts in the INIT ACK and cookie
+    uint32_t local_tag, local_tsn, local_tie_tag, peer_tie_tag;
 };
 
-struct Handshake_View {
-    Association_State state;
-    const TCB_Peer& peer;
-    const Paths& paths;
-};
-
-enum class Birth { NEW, RESTART, ADOPT };
-
-struct Handshake_Result {
-    std::vector<Deliverable> replies;
-    std::vector<Notification> notifications;
-    std::optional<std::pair<Birth, Established>> birth;
-    std::optional<size_t> rest;     // first chunk left for the association; nullopt drops the rest of the packet
-};
-
-class Handshake {
+class Responder {
 public:
     void configure(uint16_t local_port, std::vector<in_addr> advertised);   // at sctp_run
 
-    Handshake_Result initiate(Association_Key, const sockaddr_in& peer, uint16_t port, Time now);
-    bool has(Association_Key) const;
-    bool claims(const SCTP_Packet&, Association_Key) const;   // lead chunk INIT or COOKIE ECHO, or key is an initiation
-    Handshake_Result receive(const SCTP_Packet&, const Inbound_Datagram&, Association_Key,
-                             std::optional<Handshake_View>, Time now);
-    void on_sent(Association_Key, Time now);                  // starts T1 when the held packet leaves
-    std::vector<std::pair<Association_Key, Handshake_Result>> on_timeout(Time now);
-    std::optional<Time> next_deadline() const;
-    Handshake_Result shutdown(Association_Key);
-    Handshake_Result abort(Association_Key, std::vector<uint8_t> reason);
-    Paths* paths(Association_Key);                            // heartbeat and set_primary on an initiation
+    // The INIT ACK, or the ABORT refusing the INIT, for an INIT with no TCB.
+    std::optional<Deliverable> answer_init(const SCTP_Packet&, const Inbound_Datagram&, Time now);
+
+    // The two halves of answer_init, for an association's INIT handler.
+    std::variant<Valid_Init, Deliverable> check_init(const SCTP_Packet&, const Inbound_Datagram&);
+    SCTP_Packet init_ack(const Valid_Init&, const Init_Tags&, Time now);
+
+    std::optional<Opened_Cookie> open_cookie(const SCTP_Packet&, const Inbound_Datagram&, Time now);
+    const std::vector<in_addr>& advertised() const;
 
 private:
-    Cookie_Auth cookies;
+    Cookie_Auth cookies;            // takes `now` instead of reading a clock
     uint16_t local_port;
-    std::vector<in_addr> advertised;
-    std::unordered_map<Association_Key, Initiation> initiations;
+    std::vector<in_addr> advertised_;
 };
 ```
 
-The handshake emits COMM_UP, RESTART and CANT_STR_ASSOC itself. For a
-`Birth::NEW` with no key yet, `apply` allocates the key and stamps it on the
-result's notifications. A COOKIE ACK goes in `replies`. Orphans are sent before
-any association is polled, so the COOKIE ACK still leaves ahead of anything the
-new association sends.
-
-`apply` carries out the birth:
-
-| Birth | Endpoint does |
-|---|---|
-| `NEW` | If a closing association is still under the key, `retire` it. Construct an `Association` from `Established` under the key (an initiation's key, or a new one). Register its addresses in `peer_addresses`. Erase the initiation if there was one. |
-| `RESTART` | `retire` the old association, silently. Construct a fresh one under the same key and register its addresses. |
-| `ADOPT` | `flush` the association, then `adopt(established, now)`, `abandon_open`, `on_read(receives.buffered_bytes(key), now)`, and register any new addresses. |
-
-`apply` does this before it enqueues the result's notifications, so anything the
-old association delivered earlier in the pass reaches the application ahead of a
-RESTART notification, and nothing it delivered is lost.
-
-When an initiation ends without a birth (refused INIT ACK, ABORT, T1 or
-stale-cookie retries exhausted, `sctp_shutdown` / `sctp_abort`), `apply` sees
-`!handshake.has(key)` and erases its `peer_addresses` entries.
-
-### The §5.2 cases, and what else reaches an initiation
-
-| Case | Handled by | Touches an association? |
-|---|---|---|
-| INIT with no TCB (§5.1) | responder | no |
-| INIT in COOKIE_WAIT / COOKIE_ECHOED (§5.2.1) | initiation + responder | no |
-| INIT in ESTABLISHED or later (§5.2.2) | responder, using the view's tags, tie-tags and paths for the new-address ABORT check | read only |
-| INIT in SHUTDOWN_ACK_SENT (§9.2) | responder replies with SHUTDOWN ACK | read only |
-| INIT ACK in COOKIE_WAIT | the initiation moves to COOKIE_ECHOED and sends the COOKIE ECHO; a refused INIT ACK ends it with CANT_STR_ASSOC | no |
-| COOKIE ECHO, no TCB, valid | responder → `NEW` + COOKIE ACK + COMM_UP | creates one |
-| COOKIE ECHO, no TCB, stale (§5.2.6) | responder → Stale Cookie ERROR | no |
-| §5.2.4 A | in SHUTDOWN_ACK_SENT: SHUTDOWN ACK + Cookie Received While Shutting Down. Otherwise `RESTART` + COOKIE ACK + RESTART notification | replaces it |
-| §5.2.4 B against an initiation | `NEW` + COOKIE ACK + COMM_UP | creates one |
-| §5.2.4 B against an association | `ADOPT` + COOKIE ACK: new peer tag, initial TSN, a_rwnd and addresses, receive side reset, confirmation probes armed | yes, through `Association::adopt` only |
-| §5.2.4 C | drop | no |
-| §5.2.4 D against an initiation in COOKIE_ECHOED | `NEW` + COOKIE ACK + COMM_UP | creates one |
-| §5.2.4 D against an association | COOKIE ACK | no |
-| COOKIE ACK in COOKIE_ECHOED | `NEW` + COMM_UP | creates one |
-| Stale Cookie ERROR in COOKIE_ECHOED (§5.2.6) | back to COOKIE_WAIT with a Cookie Preservative, or CANT_STR_ASSOC after `MAX_STALE_COOKIE_RETRIES` | no |
-| other ERROR for an initiation | REMOTE_ERROR | no |
-| ABORT for an initiation | ends with CANT_STR_ASSOC | no |
-| HEARTBEAT in COOKIE_ECHOED (the peer is ESTABLISHED and its COOKIE ACK was lost) | answered with HEARTBEAT ACK, using `Paths` | no |
-| DATA with no user data for an initiation | ABORT with No User Data | no |
-| unrecognized chunks for an initiation | reported with the peer's tag | no |
-| T1 expiry | resend `held`, or CANT_STR_ASSOC after Max.Init.Retransmits | no |
-| `sctp_shutdown` / `sctp_abort` on an initiation | ends silently; `sctp_abort` sends an ABORT if the peer's tag is known | no |
-| `sctp_change_heartbeat` / `sctp_set_primary` on an initiation | `handshake.paths(key)` | no |
-| `sctp_request_heartbeat` on an initiation | `NOT_ESTABLISHED`, as today | no |
+`answer_init` is `check_init`, then fresh tags, then `init_ack`. An association
+calls `check_init`, applies its own state's rules (§5.2.1, §5.2.2, §9.2), and
+then calls `init_ack` with its tags. That keeps today's order: an invalid INIT is
+refused before any state-dependent reply.
 
 ---
 
 ## The association
 
 ```cpp
+struct Initiate {                   // sctp_associate
+    sockaddr_in peer;
+    uint16_t peer_sctp_port, local_port;
+    std::vector<in_addr> advertised;
+};
+
 class Association {
 public:
-    explicit Association(const Established&, Time now);
+    Association(Association_Key, const Initiate&, Time now);                    // COOKIE_WAIT
+    Association(Association_Key, const State_Cookie&, Assoc_Change_State opening, Time now);  // ESTABLISHED
 
-    // Inputs, called directly by the endpoint on a live association
+    // Inputs
     Sctp_Status submit(uint16_t stream, const std::vector<uint8_t>& data, bool unordered, uint32_t ppid);
     void on_read(size_t ulp_unread, Time now);
-    void receive(const SCTP_Packet&, const Inbound_Datagram&, Time now);
+    bool receive(const SCTP_Packet&, const Inbound_Datagram&, Time now);
+    void on_init(const SCTP_Packet&, const Inbound_Datagram&, Responder&, Time now);
     void on_timeout(Time now);
     void on_packet_too_big(const sockaddr_in& destination, uint32_t size, uint32_t quoted_tag, Time now);
-    void adopt(const Established&, Time now);
     Sctp_Status shutdown(Time now);
     void abort(std::vector<uint8_t> reason, Time now);
     Sctp_Status change_heartbeat(const sockaddr_in&, bool enabled, std::optional<std::chrono::milliseconds>, Time now);
     Sctp_Status request_heartbeat(const sockaddr_in&, Time now);
     Sctp_Status set_primary(const sockaddr_in&);
 
-    // Outputs and queries
-    std::optional<Deliverable> poll_transmit(Time now, uint64_t pass);
+    // Outputs
+    void start_transmission_opportunity();
+    std::optional<Deliverable> poll_transmit(Time now);
     void on_sent(Time now);
     std::optional<Time> next_deadline() const;
     std::vector<Delivery> take_deliveries();
     std::vector<Notification> take_notifications();
-    std::optional<Close> closing() const;
-    Handshake_View handshake_view() const;
+    std::vector<sockaddr_in> take_new_addresses();
+    const std::optional<Close>& closing() const;
+    const Paths& paths() const;                    // for retire's peer_addresses upkeep
 
 private:
-    State_Machine machine_;
+    void advance(Time now);
+    void close(Close);
+
+    Association_Key key_;
+    Association_State state_;
+    TCB_Peer peer_;
+    Setup setup_;                   // setup.cpp
+    Shutdown shutdown_;             // shutdown.cpp
     Paths paths_;
     Sender sender_;
     Receiver receiver_;
-    TCB_Peer peer_;
     std::deque<Deliverable> control_;
     std::optional<Close> close_;
     std::vector<Delivery> deliveries_;
     std::vector<Notification> notifications_;
+    std::vector<sockaddr_in> new_addresses_;
 };
 ```
 
 - `Time` is `std::chrono::steady_clock::time_point`, always passed in.
-- An association starts in ESTABLISHED and starts its heartbeats in the
-  constructor. The handshake has already emitted COMM_UP or RESTART and the
-  COOKIE ACK.
-- `take_deliveries` / `take_notifications` move their vectors out and leave them
-  empty. They are the association's only output apart from packets and
-  `closing()`. Nothing else in an association can reach a queue. The endpoint
-  takes them only in `collect`, `retire` and `apply`.
+- The `Initiate` constructor starts in COOKIE_WAIT with an INIT due. The
+  `State_Cookie` constructor starts in ESTABLISHED: it emits `opening` (COMM_UP
+  or RESTART) and starts heartbeats. These are today's two
+  `init_new_association` overloads.
+- `Delivery` gains `bool abandon`: a delivery with no bytes that tells `flush` to
+  call `abandon_open`. `Receiver` appends one whenever it drops a message part
+  way through partial delivery: on §5.2.4 B, and when the association closes.
+  Because it is queued in order, everything delivered before it reaches
+  `Receive_Queue` first.
+- The `take_*` methods move their vectors out and leave them empty. Together
+  with `poll_transmit` and `closing()` they are the association's only output.
+
+Association methods are split across files by concern: `association.cpp` (the
+pipeline, `dispatch`, `advance`, `close`, outputs), `setup.cpp` (§5),
+`shutdown.cpp` (§9.2). The components' own files are listed under
+[Components](#components).
 
 ### The receive pipeline
 
-There is one fixed pipeline for every state. Per-state behaviour comes from the
-state machine's gates, not from separate classes per state.
+There is one fixed pipeline for every state. Per-state behaviour comes from
+gates such as `transmits_data()`, `receives_data()` and `accepts_heartbeat()`,
+not from separate classes per state.
 
 ```cpp
-void Association::receive(const SCTP_Packet& pkt, const Inbound_Datagram& in, Time now) {
-    if (in.lead == Lead::NONE && !accepts_tag(pkt)) return;
-    if (in.lead != Lead::INIT) paths_.record_arrival(in, now);
-    machine_.on_arrival(paths_, now);                      // SHUTDOWN_SENT: clear errors, restart T2
+bool Association::receive(const SCTP_Packet& pkt, const Inbound_Datagram& in, Time now) {
+    switch (check_tag(pkt, in)) {           // §8.5.1; a lead COOKIE ECHO with in.cookie passes
+        case Tag::DROP: return true;
+        case Tag::OOTB: return false;
+        case Tag::OK: break;
+    }
+    paths_.record_arrival(in, now);
+    on_arrival(now);                        // SHUTDOWN_SENT: clear errors, restart T2
     for (const SCTP_Chunk& chunk : control_chunks(pkt)) {
         dispatch(chunk, in, now);
-        machine_.evaluate(*this, now);
-        if (closing()) return;
+        advance(now);
+        if (close_) return true;
     }
-    receiver_.on_data(pkt, in, machine_.receives_data(), now);   // No User Data ABORT before the state gate
-    if (closing()) return;
+    if (auto violation = receiver_.on_data(pkt, receives_data(), now)) return close(*violation), true;
     report_unrecognized(in.unrecognized);
-    machine_.evaluate(*this, now);
+    advance(now);
+    return true;
 }
 ```
 
-`dispatch` is a switch over the chunk type that calls the right component.
-Evaluating after each control chunk keeps today's sequential behaviour, at a
-known cost of one `step` per chunk (see [decision 7](#decisions)). For example,
-a SACK that drains the last outstanding DATA in SHUTDOWN_PENDING has already
-moved the association to SHUTDOWN_SENT by the time a SHUTDOWN bundled after it is
-handled. Every other input also ends with `machine_.evaluate(*this, now)`.
+`dispatch` is a switch over the chunk type that calls the handler for it. A
+COOKIE ECHO is handled only as the first chunk, with `in.cookie`. `advance`
+runs after every chunk, so each chunk is handled in the state the previous one
+left behind, as today. For example, a SACK that drains the last outstanding
+DATA in SHUTDOWN_PENDING has already moved the association to SHUTDOWN_SENT by
+the time a SHUTDOWN bundled after it is handled. The DATA chunks are handed to
+`Receiver` together. Nothing in them sets a state fact, so one `advance` after
+them gives the same result as one after each. Every other input also ends with
+`advance(now)`.
+
+`on_init` runs `on_arrival` but not `record_arrival`, as today for an INIT-led
+packet. It then takes the INIT rows of the [setup table](#association-setup).
 
 ---
 
-## The state machine
+## Association setup
 
-An association's states are ESTABLISHED, SHUTDOWN_PENDING, SHUTDOWN_RECEIVED,
-SHUTDOWN_SENT and SHUTDOWN_ACK_SENT. COOKIE_WAIT and COOKIE_ECHOED belong to
-`Initiation`. There is no CLOSED state: once `closing()` is set, `live` hides
-the association and the next `collect` destroys it.
+Setup is ordinary association behaviour in `setup.cpp`. `Setup` holds what only
+matters while forming: the T1 deadline, init retransmits, stale cookie retries,
+the peer's cookie and reported parameters, the Cookie Preservative to send, and
+whether an INIT or COOKIE ECHO is due. Its packets are built by `poll_transmit`
+when due, never queued, so reaching ESTABLISHED before one leaves means it
+simply never leaves.
 
-`State_Machine` owns the state and all of §9.2: the `requested` and
-`peer_shutdown` facts, T2, T5, and building SHUTDOWN and SHUTDOWN ACK. The §9.2
-chunk handlers live in `state_machine.cpp` and record facts. Only `step` writes
-the state.
+| Case | Handled by | Result |
+|---|---|---|
+| INIT, no TCB (§5.1) | `Responder::answer_init` | INIT ACK or a refusing ABORT, on `orphans` |
+| INIT in COOKIE_WAIT (§5.2.1) | `on_init` | INIT ACK with our own tag and TSN, to the primary |
+| INIT in COOKIE_ECHOED (§5.2.1) or ESTABLISHED and later (§5.2.2) | `on_init` | ABORT if the INIT lists a new address; otherwise tie-tags drawn on the first collision, INIT ACK (our own tag and TSN in COOKIE_ECHOED) |
+| INIT in SHUTDOWN_ACK_SENT (§9.2) | `on_init` | SHUTDOWN ACK |
+| INIT ACK in COOKIE_WAIT | INIT ACK handler | records peer tag, TSN, rwnd, streams and addresses, and the cookie; `advance` moves to COOKIE_ECHOED with the COOKIE ECHO due. A refused INIT ACK closes with CANT_STR_ASSOC and an ABORT farewell |
+| COOKIE ECHO, invalid cookie | `route` | dropped |
+| COOKIE ECHO, no TCB, stale (§5.2.6) | `route` | Stale Cookie ERROR on `orphans` |
+| COOKIE ECHO, no TCB, valid | `route`, then the new association | `open` (COMM_UP), then case D: COOKIE ACK |
+| COOKIE ECHO, stale, tags not both matching | COOKIE ECHO handler | Stale Cookie ERROR |
+| §5.2.4 A | COOKIE ECHO handler | in SHUTDOWN_ACK_SENT: SHUTDOWN ACK + Cookie Received While Shutting Down. Otherwise `close(Close{.restart = cookie})`; `route` retires, opens (RESTART), and hands the packet over again: case D, COOKIE ACK |
+| §5.2.4 B | COOKIE ECHO handler | new peer tag, initial TSN, a_rwnd and addresses; `Receiver` reset (with an abandon delivery if needed); if forming, the `established` fact; otherwise confirmation probes armed. COOKIE ACK |
+| §5.2.4 C | COOKIE ECHO handler | dropped |
+| §5.2.4 D | COOKIE ECHO handler | if forming, the `established` fact. COOKIE ACK |
+| COOKIE ACK in COOKIE_ECHOED | COOKIE ACK handler | the `established` fact |
+| Stale Cookie ERROR in COOKIE_ECHOED (§5.2.6) | ERROR handler | clears the peer cookie and sets the Cookie Preservative; `advance` returns to COOKIE_WAIT with an INIT due. CANT_STR_ASSOC after `MAX_STALE_COOKIE_RETRIES` |
+| T1 expiry | `on_timeout` | the INIT or COOKIE ECHO is due again, or CANT_STR_ASSOC after Max.Init.Retransmits |
+| ABORT, other ERROR, HEARTBEAT, DATA, unrecognized chunks while forming | the ordinary handlers, through their gates | as today |
+| `sctp_shutdown` / `sctp_abort` while forming | `shutdown` / `abort` | closes silently; `abort` sends an ABORT if the peer's tag is known |
+
+---
+
+## State and closing
+
+An association's states are COOKIE_WAIT, COOKIE_ECHOED, ESTABLISHED,
+SHUTDOWN_PENDING, SHUTDOWN_RECEIVED, SHUTDOWN_SENT and SHUTDOWN_ACK_SENT. There
+is no CLOSED state: once `close_` is set, `live` hides the association and
+`retire` destroys it.
+
+Handlers record facts. `advance` is the only code that writes `state_`, apart
+from the constructors' initial state. It is an `Association` member, so its edge
+actions use the components directly:
 
 ```cpp
-void State_Machine::evaluate(Association& a, Time now) {
-    while (!a.closing() && step(a, now)) {}
-}
-
-bool State_Machine::step(Association& a, Time now) {
-    switch (state_) {
-        case ESTABLISHED:
-            if (peer_shutdown_) { state_ = SHUTDOWN_RECEIVED; return true; }
-            if (requested_) { state_ = SHUTDOWN_PENDING; return true; }
-            return false;
-        case SHUTDOWN_PENDING:
-            if (peer_shutdown_) { state_ = SHUTDOWN_RECEIVED; return true; }
-            if (!a.sender_.drained()) return false;
-            state_ = SHUTDOWN_SENT;
-            a.quiesce(); queue_shutdown(a, a.paths_.data_path()); start_t2(a, now); start_t5(now);
-            return true;
-        case SHUTDOWN_RECEIVED:
-            if (!a.sender_.drained()) return false;
-            state_ = SHUTDOWN_ACK_SENT;
-            a.quiesce(); queue_shutdown_ack(a, a.paths_.data_path()); start_t2(a, now);
-            return true;
-        case SHUTDOWN_SENT:
-            if (!peer_shutdown_) return false;
-            state_ = SHUTDOWN_ACK_SENT;
-            queue_shutdown_ack(a, a.paths_.reply_destination(*peer_shutdown_)); start_t2(a, now);
-            return true;
-        default:
-            return false;
+void Association::advance(Time now) {
+    while (!close_) {
+        switch (state_) {
+            case COOKIE_WAIT:
+                if (setup_.established) { state_ = ESTABLISHED; on_established(COMM_UP, now); continue; }
+                if (!setup_.peer_cookie) return;
+                state_ = COOKIE_ECHOED; setup_.due = true;
+                continue;
+            case COOKIE_ECHOED:
+                if (setup_.established) { state_ = ESTABLISHED; on_established(COMM_UP, now); continue; }
+                if (setup_.peer_cookie) return;
+                state_ = COOKIE_WAIT; setup_.due = true;
+                continue;
+            case ESTABLISHED:
+                if (shutdown_.peer) { state_ = SHUTDOWN_RECEIVED; continue; }
+                if (shutdown_.requested) { state_ = SHUTDOWN_PENDING; continue; }
+                return;
+            case SHUTDOWN_PENDING:
+                if (shutdown_.peer) { state_ = SHUTDOWN_RECEIVED; continue; }
+                if (!sender_.drained()) return;
+                state_ = SHUTDOWN_SENT;
+                quiesce(); queue_shutdown(paths_.data_path()); start_t2(now); start_t5(now);
+                continue;
+            case SHUTDOWN_RECEIVED:
+                if (!sender_.drained()) return;
+                state_ = SHUTDOWN_ACK_SENT;
+                quiesce(); queue_shutdown_ack(paths_.data_path()); start_t2(now);
+                continue;
+            case SHUTDOWN_SENT:
+                if (!shutdown_.peer) return;
+                state_ = SHUTDOWN_ACK_SENT;
+                queue_shutdown_ack(paths_.reply_destination(*shutdown_.peer)); start_t2(now);
+                continue;
+            case SHUTDOWN_ACK_SENT:
+                return;
+        }
     }
 }
 ```
+
+`on_established` stops T1, emits the notification and starts heartbeats. The
+`State_Cookie` constructor calls it too.
 
 Actions are attached to **edges**, not to states, because two edges into
 SHUTDOWN_ACK_SENT behave differently today. From SHUTDOWN_RECEIVED, the SHUTDOWN
 ACK goes to the data path and the association is quiesced. From SHUTDOWN_SENT,
 it goes back to where the SHUTDOWN came from. The loop handles chained
 transitions. For example, `sctp_shutdown` with nothing outstanding goes
-ESTABLISHED → SHUTDOWN_PENDING → SHUTDOWN_SENT in one evaluation.
+ESTABLISHED → SHUTDOWN_PENDING → SHUTDOWN_SENT in one call.
 
 ### Facts
 
 | Fact | Set by | Read in |
 |---|---|---|
-| `requested_` | `Association::shutdown` | ESTABLISHED |
-| `peer_shutdown_` (`std::optional<sockaddr_in>`: where it came from) | the SHUTDOWN handler, after `Sender` applies its cumulative TSN ack | ESTABLISHED, SHUTDOWN_PENDING, SHUTDOWN_SENT |
+| `setup_.peer_cookie` | the INIT ACK handler; cleared by the Stale Cookie handler | COOKIE_WAIT, COOKIE_ECHOED |
+| `setup_.established` | the COOKIE ACK handler, §5.2.4 B and D while forming | COOKIE_WAIT, COOKIE_ECHOED |
+| `shutdown_.requested` | `Association::shutdown` | ESTABLISHED |
+| `shutdown_.peer` (`std::optional<sockaddr_in>`: where it came from) | the SHUTDOWN handler, after `Sender` applies its cumulative TSN ack | ESTABLISHED, SHUTDOWN_PENDING, SHUTDOWN_SENT |
 | `Sender::drained()` | derived: cumulative TSN ack is next_tsn − 1 and nothing is waiting to be sent | SHUTDOWN_PENDING, SHUTDOWN_RECEIVED |
 
-These facts only change in one direction during an association's lifetime, so
-none of them is ever cleared. A SHUTDOWN arriving again in SHUTDOWN_ACK_SENT is
-not a transition: its handler resends the SHUTDOWN ACK and restarts T2, as today.
+Only `peer_cookie` is ever cleared, by the Stale Cookie handler, which is the
+one backward step in §5.2.6. A SHUTDOWN arriving again in SHUTDOWN_ACK_SENT is
+not a transition: its handler resends the SHUTDOWN ACK and restarts T2, as
+today.
 
 ### Closing
 
 ```cpp
 struct Close {
-    std::optional<Assoc_Change_State> notify;   // none for a user abort
+    std::optional<Assoc_Change_State> notify;   // none for a user abort or a restart
     std::optional<Deliverable> farewell;        // ABORT or SHUTDOWN COMPLETE, sent after the association is gone
+    std::optional<State_Cookie> restart;        // §5.2.4 A: route opens the replacement
 };
 
-std::optional<Close> Association::closing() const {
-    if (close_) return close_;
-    if (paths_.exhausted()) return Close{Assoc_Change_State::COMM_LOST, std::nullopt};
-    return std::nullopt;
+void Association::close(Close c) {
+    if (close_) return;
+    receiver_.abandon_open();                   // appends an abandon delivery if a partial delivery is open
+    if (c.notify) notify_assoc_change(*c.notify);
+    close_ = std::move(c);
 }
 ```
 
+`close` is the only writer of `close_`, and the first call wins. Every cause
+calls it explicitly at the point where the RFC ends the association:
+
 | Cause | Close |
 |---|---|
-| Association.Max.Retrans exceeded (T3, T2 or heartbeat) | COMM_LOST, no farewell (derived from `Paths::exhausted`) |
-| ABORT received | COMM_LOST, no farewell |
+| Association.Max.Retrans exceeded (T3, T2 or heartbeat): `Paths::count_error` returns true | COMM_LOST, no farewell |
+| Max.Init.Retransmits, `MAX_STALE_COOKIE_RETRIES`, or a refused INIT ACK | CANT_STR_ASSOC, ABORT farewell for a refused INIT ACK |
+| ABORT received | COMM_LOST, or CANT_STR_ASSOC while forming; no farewell |
 | Protocol violation found by a handler | COMM_LOST, ABORT with the cause |
 | DATA with no user data | COMM_LOST, ABORT with No User Data |
 | T5 expiry | COMM_LOST, ABORT |
 | SHUTDOWN ACK received in SHUTDOWN_SENT or SHUTDOWN_ACK_SENT | SHUTDOWN_COMP, SHUTDOWN COMPLETE |
 | SHUTDOWN COMPLETE received in SHUTDOWN_ACK_SENT | SHUTDOWN_COMP, no farewell |
-| `Association::abort` (`sctp_abort`) | no notification, ABORT with a User-Initiated Abort cause |
-
-The first writer of `close_` wins.
-
-The gates that handlers read in place of raw states are `transmits_data()`,
-`receives_data()`, `accepts_heartbeat()` and `state()`. Handlers may read the
-current state. Only `step` decides the next one.
+| `Association::abort` (`sctp_abort`) | no notification, ABORT with a User-Initiated Abort cause if the peer's tag is known |
+| `Association::shutdown` while forming | no notification, no farewell |
+| §5.2.4 A | no notification, `restart` set |
 
 ---
 
@@ -768,21 +736,24 @@ current state. Only `step` decides the next one.
 
 | Component | File | Owns | RFC |
 |---|---|---|---|
-| `State_Machine` | `state_machine.cpp` | state, shutdown facts, T2, T5, SHUTDOWN / SHUTDOWN ACK construction, the §9.2 chunk handlers | §4, §9 |
-| `Paths` | `paths.cpp` | path list, primary, confirmation, active/inactive, path and association error counts, heartbeats, RTO, `record_arrival` | §6.3.1, §8.1–8.3 |
-| `Sender` | `sender.cpp` | the checks behind `submit`, outbound messages, SSNs, TSN assignment, outstanding map, acked retransmissions, peer rwnd, zero window probing, T3 per path, fast retransmit and fast recovery, burst count, the ungated first retransmission | §6.1, §6.2.1, §6.3.2–6.3.3, §7.2.4 |
+| `Paths` | `paths.cpp` | the path vector, the primary index, the association error count, destination selection; per path: status, heartbeat, RTO, PLPMTUD, `record_arrival` | §6.3.1, §8.1–8.3 |
+| `Sender` | `sender.cpp` | the checks behind `submit`, outbound messages, SSNs, TSN assignment, outstanding map, acked retransmissions, peer rwnd, zero window probing, `Peer_Path::send`, fast retransmit and fast recovery, burst count, the ungated first retransmission | §6.1, §6.2.1, §6.3.2–6.3.3, §7.2.4 |
 | `Receiver` | `receiver.cpp` | cumulative TSN, out-of-order map, duplicate TSNs, delayed SACK timer, our rwnd, reassembly, inbound streams, held deliveries, ULP-unread count (last `on_read` plus bytes delivered since) | §6.2, §6.5–6.6, §6.9 |
 | congestion | `congestion.cpp` | free functions over `Path_Congestion&`: `grow`, `on_fast_retransmit`, `on_t3`, `decay_idle`, `initial_cwnd` | §7 |
-| plpmtud | `plpmtud.cpp` | free functions over `Plpmtud&`, called by `Paths` when a path's liveness changes and by T3's black-hole check | §8, RFC 8899 |
+| plpmtud | `plpmtud.cpp` | free functions over `Plpmtud&`, called only by `Paths` | §8, RFC 8899 |
+
+Setup and shutdown are not components. Their state (`Setup`, `Shutdown`) is
+plain data on the association, and their handlers are `Association` members in
+`setup.cpp` and `shutdown.cpp`.
 
 Components **never hold references to each other**. The association passes
 values between them, and a component may take another by `const&` as an
-argument. The congestion and PLPMTUD functions take only their own per-path
+argument. The one exception is `Sender`, which takes `Paths&` to write
+`Peer_Path::send`. The congestion and PLPMTUD functions take only their own
 struct, so the signature shows exactly what they can write.
 
 Control packets are built in the handler, at the moment the RFC says to send
-them, and returned to the association, which appends them to `control_` (see
-[Transmission](#transmission)).
+them, and appended to `control_` (see [Transmission](#transmission)).
 
 SACK processing keeps today's order:
 
@@ -798,16 +769,57 @@ void Association::on_sack(const sack_chunk_value& sack, const Inbound_Datagram& 
 `Sack_Result` is today's local `Path_Ack` vector plus the RTT sample and the
 violation flag.
 
-`Peer_Path` stays flat, owned by `Paths`, with three members set aside for their
-writers:
+### Paths
+
+`Paths` holds every destination in one vector, and the primary is an index into
+it. `set_primary` only changes the index. A `Peer_Path` holds only
+per-destination state, grouped by owner, so the type shows who writes what:
 
 ```cpp
-struct Peer_Path {
-    // address, confirmation, liveness, heartbeat, RTO: as today, written by Paths
-    Path_Congestion cc;          // congestion.cpp, called from Sender
-    Plpmtud plpmtud;             // plpmtud.cpp, called from Paths and Sender
-    std::optional<Time> t3;      // Sender
+struct Path_Send {                 // written by Sender only
+    Path_Congestion cc;            // cwnd, ssthresh, partial_bytes_acked, data_sent_at, idle_decaying, ...
+    std::optional<Time> t3;
+    Time new_data_sent_at;
 };
+
+struct Peer_Path {                 // everything but `send` is written by Paths only
+    sockaddr_in address;
+    in_addr source;
+    Path_Status status;            // confirmed, active, error_count
+    Heartbeat hb;                  // enabled, outstanding, nonce, sent_at, next, period_start
+    Rto rto;                       // has_srtt, srtt, rttvar, rto
+    Plpmtud plpmtud;
+    Path_Send send;
+};
+
+class Paths {
+public:
+    Peer_Path& operator[](size_t i) { return paths_[i]; }
+    Peer_Path& primary() { return paths_[primary_]; }
+    Peer_Path* find(const sockaddr_in&);
+    Sctp_Status set_primary(const sockaddr_in&);
+    bool count_error(Peer_Path&, Time now);    // true once Association.Max.Retrans is exceeded
+    bool on_t3(size_t i, Time now);            // RTO back-off, count_error, black-hole check
+    // data_path(), retransmission_path(), reply_destination(), on_ack(), heartbeats, ...
+private:
+    std::vector<Peer_Path> paths_;             // fixed order; the alternate-path choice walks it
+    size_t primary_;
+    uint16_t error_count_;                     // association-wide
+    std::chrono::milliseconds hb_interval_;
+};
+```
+
+Behaviour that touches one path only is a member of the sub-struct it writes.
+Anything that also reads or writes cross-path state, such as `count_error` or
+choosing a destination, is on `Paths`.
+
+A T3 expiry touches both owners, so the association runs the two halves:
+
+```cpp
+void Association::on_t3(size_t i, Time now) {
+    sender_.on_t3(paths_, i, now);   // clears send.t3, congestion::on_t3, marks for retransmission, ungated first retransmission
+    if (paths_.on_t3(i, now)) close(Close{COMM_LOST});
+}
 ```
 
 ---
@@ -818,84 +830,92 @@ Timers are plain deadlines held by whoever owns them:
 
 | Timer | Owner | Stored as |
 |---|---|---|
-| T1-init, T1-cookie | `Initiation` | `std::optional<Time> t1` |
-| T2-shutdown, T5-guard | `State_Machine` | `std::optional<Time> t2, t5` |
-| T3-rtx | `Sender` | per path, `Peer_Path::t3` |
+| T1-init, T1-cookie | `Setup` | `std::optional<Time> t1` |
+| T2-shutdown, T5-guard | `Shutdown` | `std::optional<Time> t2, t5` |
+| T3-rtx | `Sender` | per path, `Peer_Path::send.t3` |
 | Delayed SACK | `Receiver` | `std::optional<Time> delayed_sack` |
-| Heartbeat | `Paths` | per path, `hb_next` (as today) |
+| Heartbeat | `Paths` | per path, `Peer_Path::hb.next` |
 | Zero window probe | `Sender` | `std::optional<Time> zero_window_probe` |
-| PLPMTU probe, PMTU raise | `Plpmtud` | per path |
+| PLPMTU probe, PMTU raise | `Paths` | per path, in `Peer_Path::plpmtud` |
 
 `Association::next_deadline()` is the minimum over all of these, or `nullopt`
-once `closing()` is set.
-`on_timeout(now)` repeatedly fires the **earliest** due timer, breaking ties in
-the order of the table above. It evaluates the state machine after each and
-stops once `closing()` is set. That is the same order today's heap produces.
+once `close_` is set. `on_timeout(now)` repeatedly fires the **earliest** due
+timer, breaking ties by the order of the table above, then by path order. It
+runs `advance` after each and stops once `close_` is set. Today's
+`priority_queue` compares only the expiry time, so its order for ties is
+unspecified; the new order is deterministic.
 
-There is no timer queue. The endpoint takes the minimum of
-`handshake.next_deadline()` and every association's `next_deadline()` when it
-computes the `poll()` timeout. `Expiration_Queue`, `Expiration_Timer_Type`,
-`Expiration_Key` and `Expiration_Fallback` are deleted. If one scan per loop pass
-ever shows up in a profile, a `std::set<std::pair<Time, Association_Key>>` with
-the cached deadline per key is the exact replacement. It needs no generations.
+There is no timer queue. The endpoint takes the minimum of every association's
+`next_deadline()` when it computes the `poll()` timeout. `Expiration_Queue`,
+`Expiration_Timer_Type`, `Expiration_Key` and `Expiration_Fallback` are deleted.
 
-T1 resends the packet the initiation holds, and starts when that packet actually
-leaves (`Handshake::on_sent`), as today. T2 rebuilds its packet from the
-association, as today.
+T1 starts when the INIT or COOKIE ECHO actually leaves (`on_sent`), as today. T2
+rebuilds its packet from the association, as today.
 
 ---
 
 ## Transmission
 
 From the API's point of view, sending ends at `Association::submit`, which
-appends to `Sender`'s outbound messages. `Sender` builds DATA packets only when
+appends the message to `Sender`'s outbound messages and assigns its SSN, so SSNs
+follow acceptance order within a stream. `Sender` builds DATA packets only when
 they can be sent.
 
 ```cpp
-std::optional<Deliverable> Association::poll_transmit(Time now, uint64_t pass);
+void Association::start_transmission_opportunity();
+std::optional<Deliverable> Association::poll_transmit(Time now);
 void Association::on_sent(Time now);
 ```
 
 `poll_transmit` returns, in priority order:
 
-1. the head of `control_`: SACK, HEARTBEAT, HEARTBEAT ACK, SHUTDOWN, SHUTDOWN ACK,
-   ERROR and ABORT replies, each **built in its handler** with the SACK contents,
-   destination and source as of that moment, exactly as today's control queue
-   holds them. Capped at `MAX_QUEUED_CONTROL`, beyond which new control packets
-   are dropped, as today.
-2. a retransmission. The first packet after T3 expiry or Fast Retransmit is
+1. the head of `control_`: COOKIE ACK, SACK, HEARTBEAT, HEARTBEAT ACK, INIT ACK
+   for a collision, SHUTDOWN, SHUTDOWN ACK, ERROR and ABORT replies, each
+   **built in its handler** with the SACK contents, destination and source as of
+   that moment, exactly as today's control queue holds them. Capped at
+   `MAX_QUEUED_CONTROL`, beyond which new control packets are dropped, as today.
+2. the INIT or COOKIE ECHO, built from `Setup` while forming and one is due.
+3. a retransmission. The first packet after T3 expiry or Fast Retransmit is
    **not limited by cwnd** (§7.2.4, today's ungated `schedule_pending_retransmission`).
    `Sender::rtx_ungated_` is set by T3 and Fast Retransmit, and cleared by
    `on_sent`. Later retransmissions are limited by their destination's cwnd.
-3. new DATA cut from `outbound`, limited by cwnd, peer rwnd, Max.Burst and the
-   AMDCS. TSNs are assigned only at this point, as today.
+4. new DATA cut from the outbound messages, limited by cwnd, peer rwnd,
+   Max.Burst and the AMDCS. TSNs are assigned only at this point, as today.
 
-For 2 and 3, it also sets the I bit and bundles any pending delayed SACK, as
-`prepare_data_packet` does. `pass` is the send pass number. `Sender` resets its
-burst count when it changes, which replaces `start_transmission_opportunity`.
+For 3 and 4, it also sets the I bit and bundles any pending delayed SACK, as
+`prepare_data_packet` does. Outbound calls `start_transmission_opportunity()` on
+an association the first time it polls it in a pass, which resets the burst
+count.
 
-**The packet in hand.** The packet returned stays "in hand" until `on_sent`
-commits it. Committing means the outstanding entry is created, T3 starts, peer
-rwnd is reduced, the RTT and heartbeat timestamps are taken, and the control
-entry is popped. If `sendto` fails, the endpoint simply doesn't call `on_sent`,
-and the next `poll_transmit` returns the same packet, bundled SACK included. This
-replaces `requeue_bundled_sack`, `refill_*`, `remove_retransmissions_of_type`,
+**The packet in hand.** `poll_transmit` only builds a packet. It stays "in hand",
+and the next `poll_transmit` returns it again, until `on_sent` commits it. The
+endpoint calls `on_sent` only after `sendto` succeeds. If `sendto` fails, the
+endpoint simply doesn't call `on_sent`, and there is nothing to undo.
+
+Committing means the control entry is popped or the setup packet is no longer
+due (T1 starts), T3 starts, peer rwnd is reduced, the RTT and heartbeat
+timestamps are taken, and `rtx_ungated_` and the burst count are updated.
+`on_sent` commits each DATA chunk against the outstanding map **as it is now**:
+a chunk acknowledged while the packet was in hand is skipped, not made
+outstanding again. The packet itself goes out unchanged. The peer treats a
+retransmitted chunk it has already acknowledged as a duplicate, and ignores a
+bundled SACK that has fallen behind (§6.2.1 D i). So no input has to know
+whether a packet is in hand.
+
+This replaces `requeue_bundled_sack`, `refill_*`, `remove_retransmissions_of_type`,
 `remove_acked_retransmissions` and `schedule_pending_retransmission(gated)`.
 
 The send pass:
 
 ```
-pass += 1
 for up to MAX_SEND_BATCH packets:
     take the next orphan, or else round-robin the next association with something to send
+        (start_transmission_opportunity() the first time an association is polled in this pass)
     sendto
-    ok:   orphan → pop it (and handshake.on_sent(location) if it was an INIT or COOKIE ECHO)
+    ok:   orphan → pop it
           association → on_sent(now)
     fail: set the back-off time to now + SEND_RETRY_DELAY and end the pass
 ```
-
-`orphans` holds packets no association owns: OOTB replies, every handshake reply,
-and the farewell of a retired association.
 
 ---
 
@@ -903,15 +923,15 @@ and the farewell of a retired association.
 
 | Today | Becomes |
 |---|---|
-| `Association_TCB::state` | `State_Machine::state_`, and `Initiation::state` for COOKIE_WAIT / COOKIE_ECHOED |
-| `TCB_Peer` | `Association::peer_` (set at construction, changed only by `adopt`) and `Initiation::peer` |
-| `Handshake` struct | `Initiation` |
-| `Paths` struct + `Peer_Path` | `Paths` (also held by `Initiation` and `Established`) |
-| cwnd fields of `Peer_Path` | `Peer_Path::cc`, through `congestion.cpp` |
+| `Association_TCB::state` | `Association::state_` |
+| `TCB_Peer` | `Association::peer_` |
+| `Handshake` struct | `Association::setup_` (`Setup`), with T1, the peer cookie and the due flag |
+| `Paths` struct + `Peer_Path` | `Paths`. `Paths::primary` changes from an address to an index. `Peer_Path` fields regroup into `status`, `hb`, `rto`, `plpmtud`, `send` |
+| cwnd fields of `Peer_Path` | `Peer_Path::send.cc`, through `congestion.cpp` |
 | `in_fast_recovery`, `fast_recovery_exit_tsn`, `burst_count` | `Sender` |
 | `TCB_Send_Side` | `Sender` |
 | `TCB_Receive_Side` | `Receiver` |
-| `SCTP_Socket::cookie_authorizer` | `Handshake::cookies` |
+| `SCTP_Socket::cookie_authorizer` | `Responder::cookies` |
 | `Expiration_Queue` entries | deadlines in each owner |
 | `Send_Queue` control tier | `Association::control_`, plus `orphans` for packets with no association |
 | `Send_Queue` retransmission / new data tiers | built on demand by `poll_transmit` |
@@ -924,43 +944,48 @@ and the farewell of a retired association.
 
 | Today (`src/socket/…`) | Target |
 |---|---|
-| `api.cpp`: `sctp_associate` | `endpoint/api.cpp` → `Handshake::initiate` |
+| `api.cpp`: `sctp_associate` | `endpoint/api.cpp`: construct `Association(key, Initiate, now)` |
 | `api.cpp`: `sctp_send_data` | `endpoint/api.cpp`: lock, `Association::submit` |
-| `api.cpp`: `sctp_recv_data(_from)`, `finish_read`, `sctp_recv_notification` | `endpoint/api.cpp`, queue reads only; `finish_read` no longer locks |
-| `api.cpp`: other `sctp_*` calls, `close_associations`, `advertised_addresses` | `endpoint/api.cpp`, direct calls on `live(key)` or the handshake |
-| `api.cpp`: `init_new_association` ×2 | `Established` from a cookie or an initiation, then `Association(const Established&, ...)` |
-| `api.cpp`: `add_peer_addresses`, `forget_peer_addresses`, `remove_association` | `endpoint/endpoint.cpp`: `apply` / `retire` |
+| `api.cpp`: `sctp_recv_data(_from)`, `finish_read`, `sctp_recv_notification` | `endpoint/api.cpp`, queue reads only; `finish_read` no longer takes `associations_mutex` |
+| `api.cpp`: other `sctp_*` calls, `close_associations` | `endpoint/api.cpp`, direct calls on `live(key)` |
+| `api.cpp`: `advertised_addresses` | `Responder::advertised` |
+| `api.cpp`: `init_new_association` ×2 | the two `Association` constructors |
+| `api.cpp`: `add_peer_addresses`, `forget_peer_addresses`, `remove_association` | `endpoint/endpoint.cpp`: `open` / `register_addresses` / `retire`; the TCB side becomes `new_addresses_` |
 | `api.cpp`: `record_arrival` | `Paths::record_arrival` |
 | `api.cpp`: `sctp_change_heartbeat`, `sctp_request_heartbeat`, `sctp_set_primary` bodies | `Paths` |
-| `api.cpp`: `abandon_partial_delivery` | `Receiver` resets; the endpoint calls `abandon_open` on retire, restart and adopt |
+| `api.cpp`: `abandon_partial_delivery` | `Receiver` appends an abandon delivery; `flush` calls `abandon_open` |
 | `event_loop.cpp`: `event_loop`, `next_poll_timeout`, `wake_event_loop` | `endpoint/event_loop.cpp` |
 | `event_loop.cpp`: `run_receiving` | `endpoint/inbound.cpp` |
 | `event_loop.cpp`: `run_sending`, `handle_send_packet`, `sending_socket` | `endpoint/outbound.cpp` |
 | (new) `collect` from phase 1 | `endpoint/endpoint.cpp`: `collect`, `flush` |
 | `api.cpp`: `find_tcb` | `endpoint/endpoint.cpp`: `live` |
-| `event_loop.cpp`: `send_allowances`, `refill_*`, `arm_zero_window_probes`, `prepare_data_packet`, `requeue_bundled_sack`, `packet_sent`, `start_transmission_opportunity` | `Association::poll_transmit` / `on_sent` and `Sender` (mostly deleted) |
-| `event_loop.cpp`: `schedule_expirations_after_send` | DATA / HEARTBEAT part → `Association::on_sent`; INIT / COOKIE ECHO part → `Handshake::on_sent` |
+| `event_loop.cpp`: `send_allowances`, `refill_*`, `arm_zero_window_probes`, `prepare_data_packet`, `requeue_bundled_sack`, `packet_sent`, `start_transmission_opportunity` | `Association::poll_transmit` / `on_sent` / `start_transmission_opportunity` and `Sender` (mostly deleted) |
+| `event_loop.cpp`: `schedule_expirations_after_send` | `Association::on_sent` |
 | `event_loop.cpp`: `schedule_expiration`, `cancel_expiration(s)`, `run_expire` | deleted |
-| `handlers.cpp`: `handle_recv_packet` up to finding the key, unknown-chunk stripping, OOTB part of `validate_verification_tag`, `answer_ootb` | `endpoint/inbound.cpp` (`route`) |
-| `handlers.cpp`: `validate_verification_tag` for initiations | `Handshake` |
-| `handlers.cpp`: `validate_verification_tag` for associations, `report_unrecognized_chunks`, `reply`, `packet_to`, `handle_abort`, `abort_association` | `association.cpp` |
-| `handlers.cpp`: `handle_init`, `handle_init_ack`, `handle_cookie_echo`, `handle_cookie_ack` | `handshake/` |
-| `handlers.cpp`: `handle_error` | Stale Cookie / setup part → `Handshake`; REMOTE_ERROR for associations → `association.cpp` |
-| `handlers.cpp`: `handle_shutdown*`, `do_next_shutdown_step` | `state_machine.cpp` (facts, `step`, `Close`) |
+| `handlers.cpp`: `handle_recv_packet` up to finding the key, port and INIT checks of `validate_verification_tag`, unknown-chunk stripping, `answer_ootb` | `endpoint/inbound.cpp` (`route`) |
+| `handlers.cpp`: the rest of `validate_verification_tag` | `Association::check_tag` |
+| `handlers.cpp`: `report_unrecognized_chunks`, `reply`, `packet_to`, `handle_abort`, `abort_association` | `association.cpp` |
+| `handlers.cpp`: `handle_init` | `Responder::check_init` / `init_ack` / `answer_init`; the per-state part → `Association::on_init` in `setup.cpp` |
+| `handlers.cpp`: `handle_cookie_echo` | verification → `Responder::open_cookie`; the no-TCB part → `route` + `open`; cases A–D → `setup.cpp`; the in-place restart → `Close::restart` + `route` |
+| `handlers.cpp`: `handle_init_ack`, `handle_cookie_ack` | `setup.cpp` |
+| `handlers.cpp`: `handle_error` | Stale Cookie → `setup.cpp`; REMOTE_ERROR → `association.cpp` |
+| `handlers.cpp`: `handle_shutdown*`, `do_next_shutdown_step` | `shutdown.cpp` (handlers recording facts) and `Association::advance` |
 | `handlers.cpp`: `handle_sack` | `Sender::process_sack` → `Paths::on_ack` → `Sender::after_ack` |
 | `handlers.cpp`: `handle_data_packet`, `send_sack`, `make_sack`, `receive_window`, `maybe_send_window_update` | `Receiver` |
-| `handlers.cpp`: `handle_heartbeat`, `handle_heartbeat_ack` | `Paths` (and `Handshake` for an initiation) |
+| `handlers.cpp`: `handle_heartbeat`, `handle_heartbeat_ack` | `Paths` |
 | `timers.cpp`: `handle_expiration` | deleted (dispatch becomes `on_timeout`) |
-| `timers.cpp`: T1 part of `handle_expiration` | `Handshake::on_timeout` |
-| `timers.cpp`: `handle_t3_expiration` | `Sender::on_t3` → `congestion::on_t3`, `Paths::count_error`, `plpmtud::check_for_black_hole` |
-| `timers.cpp`: `handle_t2/t5_expiration`, `restart_t2` | `state_machine.cpp` |
+| `timers.cpp`: T1 part of `handle_expiration` | `setup.cpp` |
+| `timers.cpp`: `handle_t3_expiration` | `Association::on_t3` → `Sender::on_t3` + `Paths::on_t3` |
+| `timers.cpp`: `handle_t2/t5_expiration`, `restart_t2` | `shutdown.cpp` |
 | `timers.cpp`: `record_data_sent`, `start_t3_if_stopped`, `restart_t3`, `schedule_pending_retransmission`, `handle_zero_window_probe_expiration` | `Sender` |
 | `timers.cpp`: heartbeat functions, `count_path_error`, `clear_path_errors`, `update_rto`, `record_heartbeat_sent` | `Paths` |
-| `plpmtud.cpp` | `association/plpmtud.cpp` (free functions); the lookup in `handle_icmp_ptb` / `run_icmp_errors` → `endpoint/inbound.cpp` |
+| `plpmtud.cpp` | `association/plpmtud.cpp` (free functions, called by `Paths`); the lookup in `handle_icmp_ptb` / `run_icmp_errors` → `endpoint/inbound.cpp` |
 | `internal.hpp` path helpers (`primary`, `data_path`, `retransmission_path`, `reply_destination`, `amdcs`, ...) | `Paths` member functions |
 | `internal.hpp` flight helpers (`bytes_in_flight`, `cwnd_open`, `has_unacknowledged_data`), `initial_cwnd` | `Sender` / `congestion.cpp` |
-| `internal.hpp` `cookie_source`, `cookie_key`, `generate_nonzero_tag` | `handshake/` |
+| `internal.hpp` `cookie_source`, `cookie_key` | `responder/` |
+| `internal.hpp` `generate_nonzero_tag` | `crypto/`, used by the responder and the association |
 | `internal.hpp` heartbeat info codec, cause builders | file-local helpers in `association/` |
+| `Cookie_Auth::clock` | deleted; `generate` and `verify` take `now` |
 | `src/queues/send_queue.*`, `include/sctp/queues/send_queue.hpp` | deleted |
 | `src/queues/receive_queue.*` | adds `take_read_keys()` |
 | `src/queues/expiration_queue.*` | deleted |
@@ -970,61 +995,66 @@ and the farewell of a retired association.
 ## Migration plan
 
 Each phase is one or more commits, and **every commit builds and passes
-`make test`**. The order removes the need for a back-pointer or temporary
-handshake states: each extraction happens while the code it pulls from is still
-in one place.
+`make test`**. Each extraction happens while the code it pulls from is still in
+one place, so no back-pointer is ever needed.
 
 ### Phase 0: baseline
 
 - Run `make test`, `make asan` and `make tsan` and record the results.
+- Consolidate the `SCTP_Socket_Test_Access` copies in `rfc_harness.hpp` and the
+  nine test files into one header, so each later phase updates one shim.
 
 ### Phase 1: clock, inbound datagram, per-TCB outputs (no files move)
 
-- Add `Time now` parameters through the handlers and timer functions. Only the
-  entry points call `steady_clock::now()`.
+- Add `Time now` parameters through the handlers, the timer functions and
+  `Cookie_Auth`. Only the entry points call `steady_clock::now()`.
 - Replace `thread_local inbound_datagram` with an `Inbound_Datagram` parameter.
-- Give the TCB a `control_` deque, `deliveries_` and `notifications_`. Route every
-  control `enqueue_packet`, `receives.push` and `notifications.enqueue` from
-  protocol logic into them, and drain them in a new `collect` step that runs
-  once per loop pass, before the send pass. At this phase it forwards `control_`
-  into the existing control tier, and `remove_association` flushes a TCB before
-  erasing it.
+- Give the TCB a `control_` deque, `deliveries_` (with the abandon delivery) and
+  `notifications_`. Route every control `enqueue_packet`, `receives.push`,
+  `abandon_open` and `notifications.enqueue` from protocol logic into them, and
+  drain them in a new `collect` step that runs once per loop pass, before the
+  send pass. At this phase it forwards `control_` into the existing control
+  tier, and `remove_association` flushes a TCB before erasing it.
 
 ### Phase 2: timers into the TCB
 
-- Move each timer to its owner's deadline field, one timer type per commit:
-  delayed SACK, heartbeat, zero window probe, T5, T2, T1, PLPMTU probe / raise, T3.
-- Fire them through a per-TCB `on_timeout` (earliest first), and compute the poll
-  timeout as a minimum scan.
+- Move each timer to a deadline field in the sub-struct that will become its
+  owner, one timer type per commit: `receive.delayed_sack`, `Peer_Path::hb.next`,
+  `send.zero_window_probe`, `shutdown.t5`, `shutdown.t2`, `setup.t1`, the
+  PLPMTUD deadlines in `Peer_Path::plpmtud`, `Peer_Path::send.t3`. Regroup
+  `Peer_Path` into its sub-structs in the first of these commits.
+- Fire them through a per-TCB `on_timeout` (earliest first, ties by table order),
+  and compute the poll timeout as a minimum scan.
 - Delete `Expiration_Queue`.
 
-### Phase 3: extract the handshake
+### Phase 3: the responder and setup routing
 
-- Add `src/handshake/` with `Handshake`, `Initiation`, `Established`,
-  `Handshake_View` and `Handshake_Result`. Add `orphans`, `route` and `apply` to
-  the endpoint.
-- Move the responder first (INIT / COOKIE ECHO with no TCB), then the initiator
-  (`sctp_associate`, INIT ACK, COOKIE ACK, T1, Stale Cookie, the other chunks an
-  initiation receives), then the collision cases against existing TCBs (§5.2.2,
-  §5.2.4 A / B / D).
-- From here on, a TCB is never in COOKIE_WAIT or COOKIE_ECHOED.
+- Add `src/responder/` with `Responder`, moving cookie signing, INIT validation
+  and the no-TCB INIT answer into it. `handle_init` keeps the per-state part and
+  calls `check_init` / `init_ack`.
+- Add `orphans`, `open` and `route`. Open the cookie in `route`, and make the
+  no-TCB COOKIE ECHO construct the TCB and hand it the whole packet (case D).
+- Replace the in-place restart with `Close::restart`, `retire` and `open`.
+- Build the INIT and COOKIE ECHO on demand from `Setup` instead of queueing them,
+  and delete `remove_retransmissions_of_type`.
 
-### Phase 4: the `Association` class and the state machine
+### Phase 4: the `Association` class and `advance`
 
 - `Association_TCB` → `class Association`, with `associations` becoming
   `unique_ptr<Association>`. Move `association.hpp` and `Association_State` to
   `src/association/`.
-- Move the handlers in as `Association` methods. The `find_tcb` preambles
-  disappear. Nothing in them calls a queue any more (phase 1), so no back-pointer
-  is needed. The send-path functions still in `event_loop.cpp` reach the class as
-  a friend until phase 5.
-- Add `State_Machine` with the shutdown facts, edge actions, T2 / T5 and `Close`.
-  Replace every `state =` and every `remove_association` call.
+- Move the handlers in as `Association` methods, in `association.cpp`,
+  `setup.cpp` and `shutdown.cpp`. The `find_tcb` preambles disappear. Nothing in
+  them calls a queue any more (phase 1), so no back-pointer is needed. The
+  send-path functions still in `event_loop.cpp` reach the class as a friend
+  until phase 5.
+- Add the facts, `advance` and `close`. Replace every `state =` and every
+  `remove_association` call.
 
 ### Phase 5: transmission into the association
 
-- Add `poll_transmit` / `on_sent`, the in-hand packet, `rtx_ungated_` and the send
-  pass with orphans.
+- Add `poll_transmit` / `on_sent`, the in-hand packet, `rtx_ungated_`,
+  `start_transmission_opportunity` and the send pass with orphans.
 - Move control packets first (the per-TCB deque from phase 1 stops forwarding),
   then retransmissions, then new DATA.
 - Delete `Send_Queue`; `sctp_send_data` locks and calls `Association::submit`.
@@ -1035,13 +1065,22 @@ in one place.
 ### Phase 6: split the components
 
 One per commit, from least to most entangled: `plpmtud.cpp` functions →
-`congestion.cpp` functions → `Paths` → `Receiver` → `Sender`.
+`congestion.cpp` functions → `Paths` → `Receiver` → `Sender`. The timer fields
+already sit in their owner's sub-struct (phase 2), so each move takes whole
+structs.
 
 ### Phase 7: endpoint tidy-up and docs
 
 - Rename `src/socket/` → `src/endpoint/`, and split it into `api.cpp`,
   `inbound.cpp`, `event_loop.cpp`, `outbound.cpp` and `endpoint.cpp` as in
   [Endpoint modules](#endpoint-modules).
+- Rename `src/protocol/` → `src/wire/`, so the wire format (`builders`,
+  `serialize`, `checksum`) is not confused with the protocol core in layer 3.
+  Update its `"protocol/..."` includes across `src/`, `tests/` and `fuzz/`.
+  `include/sctp/protocol/` keeps its name, because it is public.
+- Update the Makefile's layout comment. `src/endpoint/`, `src/responder/` and
+  `src/association/` are internal and have no counterpart under `include/sctp/`.
+  The `src/*/*.cpp` glob and `-Isrc` already cover the new directories.
 - Rewrite `docs/devs/01`–`08` and `10` for the new layout. Delete this spec or
   fold it into `01-architecture.md`.
 
@@ -1050,71 +1089,99 @@ One per commit, from least to most entangled: `plpmtud.cpp` functions →
 ## Testing
 
 The integration, interop and `tests/rfc/` tests go through the public API or the
-wire, so they are the regression net throughout. The white-box tests use
-`SCTP_Socket_Test_Access`, which is defined separately in `rfc_harness.hpp` and
-nine test files. They touch `associations`, `expirations.active/queue`,
-`init_new_association`, `add_peer_addresses` and `handle_recv_packet`.
+wire, so they are the regression net throughout. The white-box tests go through
+the single `SCTP_Socket_Test_Access` from phase 0.
 
-- **Phases 1–5:** update the `Test_Access` shims with each change and leave the
-  test bodies alone. Expiration checks become checks on deadlines.
-  `establish(...)` builds an `Established` and constructs the association from it.
-- **New in phase 3:** a sans-IO harness that drives two `Handshake`s against each
-  other, covering every row of the §5.2 table without sockets.
-- **New in phase 5:** the same harness drives two `Association`s in memory, with a
-  fake clock and programmable loss, reordering and duplication.
+- **Phases 1–5:** update the shim with each change and leave the test bodies
+  alone. Expiration checks become checks on deadlines. `establish(...)`
+  constructs an association from a `State_Cookie`.
+- **New in phase 3:** unit tests for `Responder`: INIT validation, cookie round
+  trip, staleness at a given `now`.
+- **New in phase 5:** a sans-IO harness that drives two `Association`s and a
+  `Responder` per side in memory, with a fake clock and programmable loss,
+  reordering and duplication. It covers every row of the
+  [setup table](#association-setup) without sockets.
 - **Phase 7:** move the white-box tests that only needed internals to build TCBs
-  onto the sans-IO harness, and consolidate the remaining `Test_Access` copies
-  into one.
-- `fuzz_state_cookie` targets `Handshake::receive`. `fuzz_packet` gains a mode that
-  feeds an established `Association`.
+  onto the sans-IO harness.
+- `fuzz_state_cookie` targets `Responder::open_cookie`. `fuzz_packet` gains a
+  mode that feeds an established `Association`.
 
 ---
 
 ## Invariants
 
-These must hold once the work is finished. They can be checked by review and by grep:
+These must hold once the work is finished. They can be checked by review and by
+grep:
 
-1. An association's state is written only by `State_Machine::step`.
-2. No `Association` exists in COOKIE_WAIT or COOKIE_ECHOED. The responder
-   allocates nothing before a cookie verifies.
-3. Nothing under `src/association/` or `src/handshake/` includes
+1. An association's `state_` is written only by `Association::advance` and the
+   constructors. `close_` is written only by `Association::close`, and the
+   first call wins.
+2. The responder holds no per-peer state. No `Association` exists for a peer
+   whose cookie has not verified, unless the local ULP called `sctp_associate`.
+3. Nothing under `src/association/` or `src/responder/` includes
    `<sctp/socket.hpp>`, `<mutex>`, `<thread>` or a queue header, or calls
    `steady_clock::now()`.
-4. Nothing under `src/association/` includes a `src/handshake/` header.
-5. The handshake receives an association only as a `Handshake_View` (const
-   references), and changes it only through `Birth::ADOPT` or by having the
-   endpoint replace it.
+4. Nothing under `src/responder/` includes a `src/association/` header.
+5. Only the endpoint creates or destroys an association: `sctp_associate` and
+   `open` create, `retire` destroys.
 6. The endpoint calls into an association only through `live`. An association's
-   output is `poll_transmit`, `take_deliveries`, `take_notifications` and
-   `closing`, nothing else. The last three are read only by `collect`, `retire`
-   and `apply`, and only `retire` destroys an association.
+   output is `poll_transmit`, the `take_*` methods and `closing`, nothing else.
+   `take_deliveries` and `take_notifications` are called only by `flush`.
 7. No component holds a pointer or reference to another component. The
-   congestion and PLPMTUD functions take only their own per-path struct.
+   congestion and PLPMTUD functions take only their own struct. `Sender`
+   writes only `Peer_Path::send`; every other component takes `Paths` only as
+   `const Paths&`.
 8. The endpoint never branches on `Association_State`.
 9. `sctp_recv_data(_from)` and `sctp_recv_notification` touch only their queue
    and never take `associations_mutex`. `sctp_send_data` holds it only for
    `submit`.
-10. Calls go only from the endpoint into the handshake and the association.
-    Nothing under `src/association/` or `src/handshake/` holds a callback, a
-    pointer, or a reference to anything in `src/endpoint/`.
-11. The handshake and the association never call each other. Every interaction
-    between them goes through the endpoint (`Handshake_View`, `apply`).
-12. No queue sits between two pieces of code that run on the loop thread.
+10. The core never calls the endpoint. Nothing under `src/association/` or
+    `src/responder/` holds a callback, a pointer, or a reference to anything in
+    `src/endpoint/`.
+11. No queue sits between two pieces of code that run on the loop thread.
 
 ---
 
 ## Decisions
 
-| # | Decision | Outcome |
-|---|---|---|
-| 1 | Commit DATA when `poll_transmit` returns it, or after `sendto` succeeds | After `sendto` (`on_sent`), to keep §6.3.2 timing unchanged. A failed send leaves the packet in hand |
-| 2 | `Peer_Path` split into sub-structs per writer, or kept flat | Flat, with `cc`, `plpmtud` and `t3` set aside for their writers |
-| 3 | Directory names `src/endpoint/`, `src/handshake/`, `src/association/` | As proposed. The Makefile's `src/*/*.cpp` glob already picks them up |
-| 4 | Send-side check: a gate snapshot in a send queue, or a brief lock on the association | Brief lock, and `submit` checks and appends in one call. A gate snapshot raced with the loop and could accept a message after a SHUTDOWN had been processed |
-| 5 | Control calls direct under the lock, or queued as commands like sends | Direct. Each returns a status that depends on current state |
-| 6 | Tie-tags generated lazily on the first colliding INIT (today), or when the association / initiation is created | At creation, so `Handshake_View` can stay const. Tie-tags only go on the wire in an INIT ACK answering a collision, so nothing observable changes |
-| 7 | Evaluate the state machine after each control chunk, or once after all control chunks | **After each.** It reproduces today's sequential handling of bundled control chunks exactly. **Known cost, to revisit:** one `step` switch per control chunk, plus another each time a transition chains. This is negligible next to chunk processing, but if profiling shows otherwise, the alternative is to evaluate only after the chunks that can set a fact (SACK, SHUTDOWN, SHUTDOWN ACK, SHUTDOWN COMPLETE, ABORT, and anything that can set `close_`) |
-| 8 | Global send tiers across associations (today), or round-robin per association | Round-robin. **Accepted deviation:** today every association's control packets go before anyone's retransmissions, and every retransmission before anyone's new DATA. Afterwards, that priority holds within each association but not across them. Nothing changes in what any single peer sees |
-| 9 | Queues between the loop's modules and the core (an inbound queue, an outbound queue), or direct calls | Direct calls. They share the loop thread, so a queue decouples nothing. An outbound queue would commit packets before `sendto` (contradicting decision 1), lose the in-hand retry, build SACKs and DATA that go stale before they leave, and lose the per-association priority and round-robin |
-| 10 | Send and control calls as commands to the loop with a reply (only the loop thread touches associations, `associations_mutex` removed), or a brief lock | Brief lock. Commands with a reply would cost every `sctp_send_data` a wakeup round trip. A command without a reply cannot return the status synchronously. Checking against a snapshot of the state races with a SHUTDOWN being processed (decision 4). **Kept as an alternative** if lock contention ever outweighs the round trip |
-| 11 | One wrapper (`drive`) around every input that refreshes the association first and collects its output after, or direct calls with one `collect` phase per pass | Direct calls. Sends go straight into the association with `submit`, application reads arrive with `on_read`, and output is collected once per pass before the send pass. A closing association is hidden by `live` until `collect` retires it, so later input sees no association, as today. Deliveries and notifications reach their queues at the end of the pass, not after each input. Nothing changes on the wire |
+- **The initiator is an `Association`; only the responder is stateless.** §4
+  creates the TCB on ASSOCIATE, and §5.2 is written per TCB state. A separate
+  initiation object would repeat the ABORT, ERROR, HEARTBEAT and DATA handling
+  and need a hand-off when it completed.
+- **A restart replaces the association** (retire, then open) rather than
+  resetting it in place, so construction is the only way an association's
+  state is initialised.
+- **No queue below the thread crossing.** Inbound, Timeouts, Outbound and the
+  core all run on the loop thread, so a queue would decouple nothing. An
+  outbound queue would also commit packets before `sendto`, and lose
+  per-association priority.
+- **Send and control calls run under the lock, not through a queue,** because
+  their status depends on the association's current state. Checking a snapshot
+  and appending later could accept a message after a SHUTDOWN had been
+  processed.
+- **One `collect` per pass, not a flush after each input.** Flushing after each
+  input would run `retire` on application threads too, putting `orphans` and
+  `peer_addresses` under a lock.
+- **Commit on send (the packet in hand).** T3 and the RTT measurement start when
+  the packet leaves, and a local send failure never looks like loss (§6.3.3,
+  §7.2.3).
+- **Paths in a vector with a primary index.** Every path is live at once, so
+  every update finds its path in one place. The vector keeps the order paths
+  were learned, which the alternate-path choice, heartbeat order and timer
+  tie-breaking walk.
+- **Scans instead of indexes.** `collect` and the deadline minimum scan every
+  association each pass. If that shows up in a profile, the replacement is a set
+  of keys touched this pass, and a `std::set<std::pair<Time, Association_Key>>`
+  of cached deadlines.
+
+**Accepted deviations**, both only in ordering across associations, never in
+what a single peer sees:
+
+- **Send order.** Today every association's control packets go before anyone's
+  retransmissions, and every retransmission before anyone's new DATA. Afterwards
+  that priority holds within each association but not across them.
+- **Notification order.** Today a notification is queued the moment its event
+  happens. Afterwards an association's notifications reach `Notification_Queue`
+  at `collect` (or at `retire` for a restart), so each association's stay in
+  order, but notifications from different associations in the same pass can
+  arrive in a different order from today.
