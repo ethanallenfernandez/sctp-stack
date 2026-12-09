@@ -1027,10 +1027,13 @@ does not fail the run.
 
 1. **Public types.** `include/sctp/protocol/sctp.hpp` (wire structs),
    `tsn.hpp` (serial number arithmetic), `include/sctp/status.hpp`,
-   `include/sctp/platform/compat.hpp`, `Association_Key` and `Peer_Key`.
+   `include/sctp/platform/compat.hpp`, and `Association_Key` and `Peer_Key` in
+   `include/sctp/keys.hpp`. Public names stay as in the archive, so the tests
+   that use them come back unchanged.
+   - Brings back `tests/support.hpp` (its non-socket helpers only).
+   - New: `tests/unit/tsn.cpp`.
 2. **Wire format** (`src/wire/`): `serialize`, `checksum`, `builders`.
-   - Brings back `tests/support.hpp` (its non-socket helpers only),
-     `tests/unit/wire.cpp` and `fuzz/fuzz_packet.cpp`.
+   - Brings back `tests/unit/wire.cpp` and `fuzz/fuzz_packet.cpp`.
 3. **Crypto** (`src/crypto/`): HMAC, random numbers and nonzero tags,
    `Cookie_Auth` with `generate` and `verify` taking `now`.
    - Brings back `tests/unit/hmac.cpp`, `tests/unit/random.cpp` and
