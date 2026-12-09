@@ -1007,8 +1007,10 @@ The new tree is built bottom-up in the order below, referencing the old logic in
 `make test` passing, the new unit or harness tests for what it added, and every
 archived test that the step makes possible brought back. A test is brought
 back by copying it from `archive/tests/` (or `archive/fuzz/`) to the same path
-in the new tree and changing only its includes and the test-access shim, never
-what it checks.
+in the new tree and changing only its includes, the test-access shim, and calls
+to helpers whose signatures changed (`find_parameter` and
+`deserialize_state_cookie` now return `std::optional`), never what it checks.
+A check that encoded a bug in the archive is changed together with the fix.
 
 ### Known failures
 
@@ -1032,8 +1034,10 @@ does not fail the run.
    that use them come back unchanged.
    - Brings back `tests/support.hpp` (its non-socket helpers only).
    - New: `tests/unit/tsn.cpp`.
-2. **Wire format** (`src/wire/`): `serialize`, `checksum`, `builders`.
+2. **Wire format** (`src/wire/`): `bytes`, `serialize` (packets, parameters
+   and the State Cookie), `checksum`, `builders`.
    - Brings back `tests/unit/wire.cpp` and `fuzz/fuzz_packet.cpp`.
+   - New: `tests/unit/state_cookie.cpp`.
 3. **Crypto** (`src/crypto/`): HMAC, random numbers and nonzero tags,
    `Cookie_Auth` with `generate` and `verify` taking `now`.
    - Brings back `tests/unit/hmac.cpp`, `tests/unit/random.cpp` and
