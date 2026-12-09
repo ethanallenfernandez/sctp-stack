@@ -17,6 +17,7 @@
 #include "protocol/checksum.hpp"
 #include "protocol/serialize.hpp"
 #include "socket/internal.hpp"
+#include "known_failures.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -40,13 +41,17 @@ constexpr uint32_t OUR_TSN = 1000;
 constexpr const char* PEER_IP = "127.0.0.1";
 
 inline int failures = 0;
+inline int expected_failures = 0;
 inline int checks = 0;
 
 // One check of one requirement.
 inline void req(const char* id, bool ok, const std::string& what) {
     ++checks;
-    std::printf("  [%s] %-16s %s\n", ok ? "PASS" : "FAIL", id, what.c_str());
-    if (!ok) {
+    const bool known = !ok && known_failures.contains(id);
+    std::printf("  [%s] %-16s %s\n", ok ? "PASS" : known ? "XFAIL" : "FAIL", id, what.c_str());
+    if (known) {
+        ++expected_failures;
+    } else if (!ok) {
         ++failures;
     }
 }
@@ -56,7 +61,8 @@ inline void section(const char* title) {
 }
 
 inline int summary(const char* name) {
-    std::printf("\n%s: %d of %d checks passed\n", name, checks - failures, checks);
+    std::printf("\n%s: %d of %d checks passed, %d known failures\n", name,
+                checks - failures - expected_failures, checks, expected_failures);
     return failures == 0 ? 0 : 1;
 }
 

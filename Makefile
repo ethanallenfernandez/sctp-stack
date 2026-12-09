@@ -11,8 +11,9 @@ WARN     := -Wall -Wextra
 OPT      ?= -O2
 SANITIZE ?=
 
-# include/ is the public API; src/ holds the internal headers. Both are split
-# into the same modules, one directory each.
+# include/ is the public API; src/ holds the internal headers. src/endpoint/,
+# src/responder/ and src/association/ are internal only. The previous
+# implementation is in archive/ and builds on its own with `make -C archive`.
 INCLUDES := -Iinclude -Isrc
 
 CXXFLAGS  = $(CXXSTD) $(WARN) $(OPT) $(SANITIZE) $(INCLUDES) -pthread

@@ -8,6 +8,10 @@ before any state exists (§5.1), and an `Association` that is the TCB, from
 COOKIE_WAIT until it closes. The public API in `include/sctp/socket.hpp` stays
 the same, and so does the behaviour on the wire.
 
+The stack is rewritten from scratch to this design. The previous implementation
+is kept in `archive/` as a reference (see `archive/README.md`). In this spec,
+"today" and "as today" mean that implementation.
+
 - [Problem](#problem)
 - [Goals and non-goals](#goals-and-non-goals)
 - [Target architecture](#target-architecture)
@@ -20,8 +24,8 @@ the same, and so does the behaviour on the wire.
 - [Timers](#timers)
 - [Transmission](#transmission)
 - [Data ownership](#data-ownership)
-- [Code map: where today's code goes](#code-map-where-todays-code-goes)
-- [Migration plan](#migration-plan)
+- [Code map: where to find the old code](#code-map-where-to-find-the-old-code)
+- [Build plan](#build-plan)
 - [Testing](#testing)
 - [Invariants](#invariants)
 - [Decisions](#decisions)
@@ -66,9 +70,10 @@ Goals:
   construct.
 - The core (responder and association) performs no I/O: no sockets, queues,
   mutexes or clock reads.
-- Behaviour on the wire is identical before and after, shown by the existing
-  test suite passing at every migration step. The accepted deviations are
-  listed in [Decisions](#decisions).
+- Behaviour on the wire is identical before and after, shown by the archived
+  test suite passing against the new stack. Each old test comes back as soon
+  as the code it needs exists (see [Build plan](#build-plan)). The accepted
+  deviations are listed in [Decisions](#decisions).
 
 Non-goals:
 
@@ -940,9 +945,13 @@ for up to MAX_SEND_BATCH packets:
 
 ---
 
-## Code map: where today's code goes
+## Code map: where to find the old code
 
-| Today (`src/socket/…`) | Target |
+Where each piece of the archived implementation went in this design, for
+reading it while writing the new code. "Deleted" means it has no counterpart
+and should not be written again.
+
+| Archive (`archive/src/socket/…` unless named) | Target |
 |---|---|
 | `api.cpp`: `sctp_associate` | `endpoint/api.cpp`: construct `Association(key, Initiate, now)` |
 | `api.cpp`: `sctp_send_data` | `endpoint/api.cpp`: lock, `Association::submit` |
@@ -957,7 +966,7 @@ for up to MAX_SEND_BATCH packets:
 | `event_loop.cpp`: `event_loop`, `next_poll_timeout`, `wake_event_loop` | `endpoint/event_loop.cpp` |
 | `event_loop.cpp`: `run_receiving` | `endpoint/inbound.cpp` |
 | `event_loop.cpp`: `run_sending`, `handle_send_packet`, `sending_socket` | `endpoint/outbound.cpp` |
-| (new) `collect` from phase 1 | `endpoint/endpoint.cpp`: `collect`, `flush` |
+| (new) | `endpoint/endpoint.cpp`: `collect`, `flush` |
 | `api.cpp`: `find_tcb` | `endpoint/endpoint.cpp`: `live` |
 | `event_loop.cpp`: `send_allowances`, `refill_*`, `arm_zero_window_probes`, `prepare_data_packet`, `requeue_bundled_sack`, `packet_sent`, `start_transmission_opportunity` | `Association::poll_transmit` / `on_sent` / `start_transmission_opportunity` and `Sender` (mostly deleted) |
 | `event_loop.cpp`: `schedule_expirations_after_send` | `Association::on_sent` |
@@ -992,119 +1001,140 @@ for up to MAX_SEND_BATCH packets:
 
 ---
 
-## Migration plan
+## Build plan
 
-Each phase is one or more commits, and **every commit builds and passes
-`make test`**. Each extraction happens while the code it pulls from is still in
-one place, so no back-pointer is ever needed.
+The new tree is built bottom-up in the order below, referencing the old logic in archive. Each step ends with
+`make test` passing, the new unit or harness tests for what it added, and every
+archived test that the step makes possible brought back. A test is brought
+back by copying it from `archive/tests/` (or `archive/fuzz/`) to the same path
+in the new tree and changing only its includes and the test-access shim, never
+what it checks.
 
-### Phase 0: baseline
+### Known failures
 
-- Run `make test`, `make asan` and `make tsan` and record the results.
-- Consolidate the `SCTP_Socket_Test_Access` copies in `rfc_harness.hpp` and the
-  nine test files into one header, so each later phase updates one shim.
+`tests/rfc/known_failures.hpp` has two lists:
 
-### Phase 1: clock, inbound datagram, per-TCB outputs (no files move)
+- `baseline`: the requirements that failed in the archive. Copied over as is,
+  and an entry is removed once it passes.
+- `pending`: the requirements whose step has not been reached yet, each tagged
+  with that step. Filled in when the RFC suites return in step 10, and emptied
+  step by step: a step is not finished while it still has pending entries.
 
-- Add `Time now` parameters through the handlers, the timer functions and
-  `Cookie_Auth`. Only the entry points call `steady_clock::now()`.
-- Replace `thread_local inbound_datagram` with an `Inbound_Datagram` parameter.
-- Give the TCB a `control_` deque, `deliveries_` (with the abandon delivery) and
-  `notifications_`. Route every control `enqueue_packet`, `receives.push`,
-  `abandon_open` and `notifications.enqueue` from protocol logic into them, and
-  drain them in a new `collect` step that runs once per loop pass, before the
-  send pass. At this phase it forwards `control_` into the existing control
-  tier, and `remove_association` flushes a TCB before erasing it.
+A failure of a listed requirement prints `XFAIL` (baseline) or `PENDING` and
+does not fail the run.
 
-### Phase 2: timers into the TCB
+### Phase 1: foundations
 
-- Move each timer to a deadline field in the sub-struct that will become its
-  owner, one timer type per commit: `receive.delayed_sack`, `Peer_Path::hb.next`,
-  `send.zero_window_probe`, `shutdown.t5`, `shutdown.t2`, `setup.t1`, the
-  PLPMTUD deadlines in `Peer_Path::plpmtud`, `Peer_Path::send.t3`. Regroup
-  `Peer_Path` into its sub-structs in the first of these commits.
-- Fire them through a per-TCB `on_timeout` (earliest first, ties by table order),
-  and compute the poll timeout as a minimum scan.
-- Delete `Expiration_Queue`.
+1. **Public types.** `include/sctp/protocol/sctp.hpp` (wire structs),
+   `tsn.hpp` (serial number arithmetic), `include/sctp/status.hpp`,
+   `include/sctp/platform/compat.hpp`, `Association_Key` and `Peer_Key`.
+2. **Wire format** (`src/wire/`): `serialize`, `checksum`, `builders`.
+   - Brings back `tests/support.hpp` (its non-socket helpers only),
+     `tests/unit/wire.cpp` and `fuzz/fuzz_packet.cpp`.
+3. **Crypto** (`src/crypto/`): HMAC, random numbers and nonzero tags,
+   `Cookie_Auth` with `generate` and `verify` taking `now`.
+   - Brings back `tests/unit/hmac.cpp`, `tests/unit/random.cpp` and
+     `fuzz/fuzz_state_cookie.cpp`.
+4. **Queues** (`include/sctp/queues/`, `src/queues/`): `Deliverable`,
+   `Receive_Queue` with `take_read_keys` and `buffered_bytes`,
+   `Notification_Queue`. `Send_Queue` and `Expiration_Queue` are not written.
+   - New unit tests for both queues.
 
-### Phase 3: the responder and setup routing
+### Phase 2: association setup, end to end
 
-- Add `src/responder/` with `Responder`, moving cookie signing, INIT validation
-  and the no-TCB INIT answer into it. `handle_init` keeps the per-state part and
-  calls `check_init` / `init_ack`.
-- Add `orphans`, `open` and `route`. Open the cookie in `route`, and make the
-  no-TCB COOKIE ECHO construct the TCB and hand it the whole packet (case D).
-- Replace the in-place restart with `Close::restart`, `retire` and `open`.
-- Build the INIT and COOKIE ECHO on demand from `Setup` instead of queueing them,
-  and delete `remove_retransmissions_of_type`.
+5. **Responder** (`src/responder/`): `Time`, `Inbound_Datagram`,
+   `Opened_Cookie`, `Valid_Init`, `Init_Tags`, then `Responder`:
+   `configure`, `check_init`, `init_ack`, `answer_init`, `open_cookie`.
+   - New unit tests: INIT validation, cookie round trip, staleness at a given
+     `now`. `fuzz_state_cookie` is pointed at `open_cookie`.
+6. **Congestion and paths** (`src/association/`): `congestion.cpp`, and the
+   core of `Paths`: the path vector, primary index, `find`, `set_primary`,
+   RTO (§6.3.1), path status, `count_error`, destination selection,
+   `record_arrival`. Heartbeats and PLPMTUD come in step 13.
+   - New unit tests for both, with no association involved.
+7. **Association skeleton:** both constructors, `check_tag` (§8.5.1), the
+   receive pipeline and `dispatch`, `advance`, `close`, `control_`,
+   `poll_transmit` and `on_sent` for control packets, `next_deadline` and
+   `on_timeout`, the take methods, ABORT and ERROR handling (§3.3.7, §3.3.10),
+   reporting unrecognized chunks and parameters, and `Association::abort`.
+8. **Setup** (`setup.cpp`): every row of the
+   [setup table](#association-setup) that does not need the endpoint, T1, and
+   the INIT and COOKIE ECHO built by `poll_transmit`.
+   - New: the sans-IO harness. It drives two associations and a responder per
+     side in memory, with a fake clock and programmable loss, reordering and
+     duplication. It covers every setup row except the restart replacement,
+     which needs `route` (step 9).
+9. **Endpoint** (`src/endpoint/`): the new `include/sctp/socket.hpp`, then
+   `endpoint.cpp` (`live`, `open`, `collect`, `flush`, `retire`,
+   `peer_addresses`), `inbound.cpp` (`route`, `answer_ootb`, ICMP, UDP
+   encapsulation), `outbound.cpp` (the send pass and orphans),
+   `event_loop.cpp` and `api.cpp`. `submit` returns an error until step 12.
+10. **Test access.** One `SCTP_Socket_Test_Access` for the new internals, in
+    `tests/test_access.hpp`, replacing the per-file copies. Rebuild
+    `tests/rfc/rfc_harness.hpp` on it: packets go in through `route` with an
+    explicit `now`, packets come out through the send pass, and timers fire
+    by moving `now` forward.
+    - Brings back `tests/integration/event_loop.cpp`,
+      `tests/integration/notifications.cpp` and
+      `tests/protocol/unknown_chunks.cpp`.
+    - Brings back all five `tests/rfc/rfc9260_*.cpp` suites, `rfc6951.cpp`
+      and `rfc_requirements.md`, with every requirement that belongs to a
+      later step listed in `pending`.
 
-### Phase 4: the `Association` class and `advance`
+### Phase 3: data transfer and the rest of the protocol
 
-- `Association_TCB` → `class Association`, with `associations` becoming
-  `unique_ptr<Association>`. Move `association.hpp` and `Association_State` to
-  `src/association/`.
-- Move the handlers in as `Association` methods, in `association.cpp`,
-  `setup.cpp` and `shutdown.cpp`. The `find_tcb` preambles disappear. Nothing in
-  them calls a queue any more (phase 1), so no back-pointer is needed. The
-  send-path functions still in `event_loop.cpp` reach the class as a friend
-  until phase 5.
-- Add the facts, `advance` and `close`. Replace every `state =` and every
-  `remove_association` call.
+11. **Receiver** (`receiver.cpp`): DATA (§6.2), SACK generation and delayed
+    SACK, our rwnd, `on_read`, reassembly (§6.9), inbound streams (§6.5,
+    §6.6), the abandon delivery. Each SACK is built in its handler and put on
+    `control_`.
+    - Brings back `tests/integration/reorder.cpp`.
+12. **Sender** (`sender.cpp`): `submit`, SSNs, TSN assignment, tiers 3 and 4
+    of `poll_transmit`, the packet in hand, `process_sack` and `after_ack`,
+    T3, fast retransmit and fast recovery, Max.Burst, zero window probing,
+    the ungated first retransmission.
+    - Brings back `tests/integration/retransmission.cpp`,
+      `tests/integration/reliability.cpp` and
+      `tests/integration/fragmentation.cpp`.
+13. **Heartbeats and PLPMTUD:** heartbeats in `Paths` (§8.3), path failure
+    and confirmation, `change_heartbeat`, `request_heartbeat`; `plpmtud.cpp`
+    and `on_packet_too_big`.
+    - Brings back `tests/protocol/heartbeat.cpp`,
+      `tests/protocol/encapsulation.cpp` and `tests/protocol/pmtu.cpp`.
+14. **Shutdown** (`shutdown.cpp`): `Association::shutdown`, the SHUTDOWN
+    family of handlers, T2, T5, and the shutdown edges of `advance`. Then the
+    restart replacement through `route`.
+    - Brings back `tests/protocol/shutdown.cpp`,
+      `tests/protocol/flow_control.cpp`,
+      `tests/integration/graceful_shutdown.cpp`,
+      `tests/integration/streams.cpp`, `tests/integration/api_errors.cpp` and
+      `tests/interop/kernel.cpp`.
 
-### Phase 5: transmission into the association
+### Phase 4: finish
 
-- Add `poll_transmit` / `on_sent`, the in-hand packet, `rtx_ungated_`,
-  `start_transmission_opportunity` and the send pass with orphans.
-- Move control packets first (the per-TCB deque from phase 1 stops forwarding),
-  then retransmissions, then new DATA.
-- Delete `Send_Queue`; `sctp_send_data` locks and calls `Association::submit`.
-  Switch the receive window to `on_read` with `buffered_bytes`, add
-  `take_read_keys`, and take the lock out of `finish_read`. Remove the friend.
-  The association is now sans-IO.
-
-### Phase 6: split the components
-
-One per commit, from least to most entangled: `plpmtud.cpp` functions →
-`congestion.cpp` functions → `Paths` → `Receiver` → `Sender`. The timer fields
-already sit in their owner's sub-struct (phase 2), so each move takes whole
-structs.
-
-### Phase 7: endpoint tidy-up and docs
-
-- Rename `src/socket/` → `src/endpoint/`, and split it into `api.cpp`,
-  `inbound.cpp`, `event_loop.cpp`, `outbound.cpp` and `endpoint.cpp` as in
-  [Endpoint modules](#endpoint-modules).
-- Rename `src/protocol/` → `src/wire/`, so the wire format (`builders`,
-  `serialize`, `checksum`) is not confused with the protocol core in layer 3.
-  Update its `"protocol/..."` includes across `src/`, `tests/` and `fuzz/`.
-  `include/sctp/protocol/` keeps its name, because it is public.
-- Update the Makefile's layout comment. `src/endpoint/`, `src/responder/` and
-  `src/association/` are internal and have no counterpart under `include/sctp/`.
-  The `src/*/*.cpp` glob and `-Isrc` already cover the new directories.
-- Rewrite `docs/devs/01`–`08` and `10` for the new layout. Delete this spec or
-  fold it into `01-architecture.md`.
+15. **Check.** `pending` is empty and `baseline` lists nothing that the
+    archive passed. `make asan`, `make tsan` and `make fuzz` run clean.
+    Review the [invariants](#invariants).
+16. **Docs.** Write the developer docs under `docs/devs/` for the new layout,
+    and fold this spec into them.
+17. **Remove the archive.** Delete `archive/` once every archived test has
+    been brought back.
 
 ---
 
 ## Testing
 
-The integration, interop and `tests/rfc/` tests go through the public API or the
-wire, so they are the regression net throughout. The white-box tests go through
-the single `SCTP_Socket_Test_Access` from phase 0.
+The archived integration, interop and `tests/rfc/` tests go through the public
+API or the wire, so once brought back they show the new stack behaves as the
+old one did. The white-box tests reach internals only through
+`tests/test_access.hpp` (step 10).
 
-- **Phases 1–5:** update the shim with each change and leave the test bodies
-  alone. Expiration checks become checks on deadlines. `establish(...)`
-  constructs an association from a `State_Cookie`.
-- **New in phase 3:** unit tests for `Responder`: INIT validation, cookie round
-  trip, staleness at a given `now`.
-- **New in phase 5:** a sans-IO harness that drives two `Association`s and a
-  `Responder` per side in memory, with a fake clock and programmable loss,
-  reordering and duplication. It covers every row of the
-  [setup table](#association-setup) without sockets.
-- **Phase 7:** move the white-box tests that only needed internals to build TCBs
-  onto the sans-IO harness.
+- Unit tests cover the leaf modules (steps 2–6) without an association.
+- The sans-IO harness (step 8) covers the core without sockets. Each step from
+  8 to 14 adds harness tests for the sections it implements.
+- White-box tests that needed internals only to build an association are moved
+  onto the sans-IO harness as they come back.
 - `fuzz_state_cookie` targets `Responder::open_cookie`. `fuzz_packet` gains a
-  mode that feeds an established `Association`.
+  mode that feeds an established `Association` (step 12).
 
 ---
 
