@@ -2,7 +2,7 @@
 #define SCTP_TESTS_SUPPORT_HPP
 
 // Checks and polling waits for the tests. The socket helpers return with the
-// endpoint (build plan step 10).
+// endpoint (build plan step 11).
 
 #include <chrono>
 #include <cstdio>

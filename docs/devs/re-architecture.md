@@ -219,6 +219,26 @@ An association's INIT handler uses the responder to answer a colliding INIT
 (§5.2.1, §5.2.2), so `src/association/` may include `responder/responder.hpp`.
 The responder never includes anything from `association/`.
 
+### The wire boundary
+
+Every byte buffer is read and written in `src/wire/`. The endpoint deserializes
+each datagram into an `SCTP_Packet` before `route`, and serializes a
+`Deliverable`'s packet just before `sendto`. The responder and the association
+see only structs: neither reads a field out of bytes, sums header sizes or knows
+the byte order. That lets the protocol logic be driven
+with structs alone and the codec be tested and fuzzed on its own.
+
+Getting there (build plan step 4) needs the structs typed all the way down:
+
+| Content | Now | Typed |
+|---|---|---|
+| INIT and INIT ACK parameters | raw TLVs in `optional_parameters`, read with `scan_parameters`, `find_parameter`, `find_ipv4_addresses`, written with `append_parameter` | named fields for each parameter of §3.3.2 and §3.3.3. The parser applies the §3.2.1 stop, skip and report rules by chunk type, and keeps each parameter to report as the raw bytes that arrived, since they are sent back unchanged |
+| State Cookie | bytes in the INIT ACK parameter and the COOKIE ECHO | stays bytes: the one exception. Ours is authenticated over the exact bytes that arrived, so `Cookie_Auth` is its codec: `generate` serializes and signs, `verify` checks the MAC and then decodes. The responder still sees only a `State_Cookie`. The peer's, in an INIT ACK received, is echoed unchanged |
+| HEARTBEAT info | bytes, decoded by a codec in the handlers | in a HEARTBEAT received: the peer's, kept as bytes and returned unchanged (§8.3). In a HEARTBEAT ACK received: ours, decoded |
+| Error causes | `error_cause{code, info bytes}`, read and built in the handlers | a typed value for each cause the stack sends or acts on (Stale Cookie, Invalid Stream Identifier, Unrecognized Parameters, Unresolvable Address, ...); an unknown cause kept as bytes |
+| Encoded sizes | header constants summed in places | answered by `wire/`, as `data_chunk_wire_size` already is: DATA bundling under the PMTU, PLPMTU probe padding, SACK fitting |
+| Malformed contents | thrown, or skipped by the reader | recorded in the struct when the RFC answers them rather than dropping the packet, so the protocol code can reply (for example Missing Mandatory Parameter for an INIT ACK without a State Cookie, §3.3.10.2). Only a malformed packet throws |
+
 ### Endpoint modules
 
 Each module is a set of `SCTP_Socket` member functions in its own file. None of
@@ -993,7 +1013,7 @@ and should not be written again.
 | `internal.hpp` flight helpers (`bytes_in_flight`, `cwnd_open`, `has_unacknowledged_data`), `initial_cwnd` | `Sender` / `congestion.cpp` |
 | `internal.hpp` `cookie_source`, `cookie_key` | `responder/` |
 | `internal.hpp` `generate_nonzero_tag` | `crypto/`, used by the responder and the association |
-| `internal.hpp` heartbeat info codec, cause builders | file-local helpers in `association/` |
+| `internal.hpp` heartbeat info codec, cause builders | `wire/` (see [The wire boundary](#the-wire-boundary)) |
 | `Cookie_Auth::clock` | deleted; `generate` and `verify` take `now` |
 | `src/queues/send_queue.*`, `include/sctp/queues/send_queue.hpp` | deleted |
 | `src/queues/receive_queue.*` | adds `take_read_keys()` |
@@ -1019,7 +1039,7 @@ A check that encoded a bug in the archive is changed together with the fix.
 - `baseline`: the requirements that failed in the archive. Copied over as is,
   and an entry is removed once it passes.
 - `pending`: the requirements whose step has not been reached yet, each tagged
-  with that step. Filled in when the RFC suites return in step 10, and emptied
+  with that step. Filled in when the RFC suites return in step 11, and emptied
   step by step: a step is not finished while it still has pending entries.
 
 A failure of a listed requirement prints `XFAIL` (baseline) or `PENDING` and
@@ -1039,44 +1059,54 @@ does not fail the run.
    - Brings back `tests/unit/wire.cpp` and `fuzz/fuzz_packet.cpp`.
    - New: `tests/unit/state_cookie.cpp`.
 3. **Crypto** (`src/crypto/`): HMAC, random numbers and nonzero tags,
-   `Cookie_Auth` with `generate` and `verify` taking `now`.
+   `Cookie_Auth` with `generate` and `verify` taking `now`, a
+   `steady_clock::time_point` that step 6's `Time` aliases. `verify` returns a
+   `Cookie_Check` (result, cookie, staleness) instead of filling arguments.
    - Brings back `tests/unit/hmac.cpp`, `tests/unit/random.cpp` and
      `fuzz/fuzz_state_cookie.cpp`.
-4. **Queues** (`include/sctp/queues/`, `src/queues/`): `Deliverable`,
+4. **Typed contents** (`include/sctp/protocol/sctp.hpp`, `src/wire/`): the
+   raw parameter, error cause and HEARTBEAT info bytes become the typed fields
+   listed in [The wire boundary](#the-wire-boundary). `deserialize_sctp_packet`
+   applies §3.2.1 and decodes our HEARTBEAT info, and the
+   builders take typed values. `scan_parameters`, `find_parameter`,
+   `find_ipv4_addresses` and `append_parameter` become file-local to `wire/`.
+   - `tests/unit/wire.cpp` and both fuzzers follow the structs: their calls
+     change, never what they check.
+5. **Queues** (`include/sctp/queues/`, `src/queues/`): `Deliverable`,
    `Receive_Queue` with `take_read_keys` and `buffered_bytes`,
    `Notification_Queue`. `Send_Queue` and `Expiration_Queue` are not written.
    - New unit tests for both queues.
 
 ### Phase 2: association setup, end to end
 
-5. **Responder** (`src/responder/`): `Time`, `Inbound_Datagram`,
+6. **Responder** (`src/responder/`): `Time`, `Inbound_Datagram`,
    `Opened_Cookie`, `Valid_Init`, `Init_Tags`, then `Responder`:
    `configure`, `check_init`, `init_ack`, `answer_init`, `open_cookie`.
    - New unit tests: INIT validation, cookie round trip, staleness at a given
      `now`. `fuzz_state_cookie` is pointed at `open_cookie`.
-6. **Congestion and paths** (`src/association/`): `congestion.cpp`, and the
+7. **Congestion and paths** (`src/association/`): `congestion.cpp`, and the
    core of `Paths`: the path vector, primary index, `find`, `set_primary`,
    RTO (§6.3.1), path status, `count_error`, destination selection,
-   `record_arrival`. Heartbeats and PLPMTUD come in step 13.
+   `record_arrival`. Heartbeats and PLPMTUD come in step 14.
    - New unit tests for both, with no association involved.
-7. **Association skeleton:** both constructors, `check_tag` (§8.5.1), the
+8. **Association skeleton:** both constructors, `check_tag` (§8.5.1), the
    receive pipeline and `dispatch`, `advance`, `close`, `control_`,
    `poll_transmit` and `on_sent` for control packets, `next_deadline` and
    `on_timeout`, the take methods, ABORT and ERROR handling (§3.3.7, §3.3.10),
    reporting unrecognized chunks and parameters, and `Association::abort`.
-8. **Setup** (`setup.cpp`): every row of the
+9. **Setup** (`setup.cpp`): every row of the
    [setup table](#association-setup) that does not need the endpoint, T1, and
    the INIT and COOKIE ECHO built by `poll_transmit`.
    - New: the sans-IO harness. It drives two associations and a responder per
      side in memory, with a fake clock and programmable loss, reordering and
      duplication. It covers every setup row except the restart replacement,
-     which needs `route` (step 9).
-9. **Endpoint** (`src/endpoint/`): the new `include/sctp/socket.hpp`, then
+     which needs `route` (step 10).
+10. **Endpoint** (`src/endpoint/`): the new `include/sctp/socket.hpp`, then
    `endpoint.cpp` (`live`, `open`, `collect`, `flush`, `retire`,
    `peer_addresses`), `inbound.cpp` (`route`, `answer_ootb`, ICMP, UDP
    encapsulation), `outbound.cpp` (the send pass and orphans),
-   `event_loop.cpp` and `api.cpp`. `submit` returns an error until step 12.
-10. **Test access.** One `SCTP_Socket_Test_Access` for the new internals, in
+   `event_loop.cpp` and `api.cpp`. `submit` returns an error until step 13.
+11. **Test access.** One `SCTP_Socket_Test_Access` for the new internals, in
     `tests/test_access.hpp`, replacing the per-file copies. Rebuild
     `tests/rfc/rfc_harness.hpp` on it: packets go in through `route` with an
     explicit `now`, packets come out through the send pass, and timers fire
@@ -1090,24 +1120,24 @@ does not fail the run.
 
 ### Phase 3: data transfer and the rest of the protocol
 
-11. **Receiver** (`receiver.cpp`): DATA (§6.2), SACK generation and delayed
+12. **Receiver** (`receiver.cpp`): DATA (§6.2), SACK generation and delayed
     SACK, our rwnd, `on_read`, reassembly (§6.9), inbound streams (§6.5,
     §6.6), the abandon delivery. Each SACK is built in its handler and put on
     `control_`.
     - Brings back `tests/integration/reorder.cpp`.
-12. **Sender** (`sender.cpp`): `submit`, SSNs, TSN assignment, tiers 3 and 4
+13. **Sender** (`sender.cpp`): `submit`, SSNs, TSN assignment, tiers 3 and 4
     of `poll_transmit`, the packet in hand, `process_sack` and `after_ack`,
     T3, fast retransmit and fast recovery, Max.Burst, zero window probing,
     the ungated first retransmission.
     - Brings back `tests/integration/retransmission.cpp`,
       `tests/integration/reliability.cpp` and
       `tests/integration/fragmentation.cpp`.
-13. **Heartbeats and PLPMTUD:** heartbeats in `Paths` (§8.3), path failure
+14. **Heartbeats and PLPMTUD:** heartbeats in `Paths` (§8.3), path failure
     and confirmation, `change_heartbeat`, `request_heartbeat`; `plpmtud.cpp`
     and `on_packet_too_big`.
     - Brings back `tests/protocol/heartbeat.cpp`,
       `tests/protocol/encapsulation.cpp` and `tests/protocol/pmtu.cpp`.
-14. **Shutdown** (`shutdown.cpp`): `Association::shutdown`, the SHUTDOWN
+15. **Shutdown** (`shutdown.cpp`): `Association::shutdown`, the SHUTDOWN
     family of handlers, T2, T5, and the shutdown edges of `advance`. Then the
     restart replacement through `route`.
     - Brings back `tests/protocol/shutdown.cpp`,
@@ -1118,12 +1148,12 @@ does not fail the run.
 
 ### Phase 4: finish
 
-15. **Check.** `pending` is empty and `baseline` lists nothing that the
+16. **Check.** `pending` is empty and `baseline` lists nothing that the
     archive passed. `make asan`, `make tsan` and `make fuzz` run clean.
     Review the [invariants](#invariants).
-16. **Docs.** Write the developer docs under `docs/devs/` for the new layout,
+17. **Docs.** Write the developer docs under `docs/devs/` for the new layout,
     and fold this spec into them.
-17. **Remove the archive.** Delete `archive/` once every archived test has
+18. **Remove the archive.** Delete `archive/` once every archived test has
     been brought back.
 
 ---
@@ -1133,15 +1163,15 @@ does not fail the run.
 The archived integration, interop and `tests/rfc/` tests go through the public
 API or the wire, so once brought back they show the new stack behaves as the
 old one did. The white-box tests reach internals only through
-`tests/test_access.hpp` (step 10).
+`tests/test_access.hpp` (step 11).
 
-- Unit tests cover the leaf modules (steps 2–6) without an association.
-- The sans-IO harness (step 8) covers the core without sockets. Each step from
+- Unit tests cover the leaf modules (steps 2–7) without an association.
+- The sans-IO harness (step 9) covers the core without sockets. Each step from
   8 to 14 adds harness tests for the sections it implements.
 - White-box tests that needed internals only to build an association are moved
   onto the sans-IO harness as they come back.
 - `fuzz_state_cookie` targets `Responder::open_cookie`. `fuzz_packet` gains a
-  mode that feeds an established `Association` (step 12).
+  mode that feeds an established `Association` (step 13).
 
 ---
 
@@ -1176,6 +1206,9 @@ grep:
     `src/responder/` holds a callback, a pointer, or a reference to anything in
     `src/endpoint/`.
 11. No queue sits between two pieces of code that run on the loop thread.
+12. Only `src/wire/`, the endpoint and `Cookie_Auth` (for the State Cookie)
+    touch encoded bytes. Nothing under `src/responder/` or `src/association/`
+    calls `read_be*`, `append_be*`, `walk_tlvs` or a `serialize_*` function.
 
 ---
 
