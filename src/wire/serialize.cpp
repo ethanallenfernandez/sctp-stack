@@ -58,6 +58,17 @@ namespace {
 
 namespace {
 
+    constexpr std::array KNOWN_PARAMETERS{
+        PARAM_HEARTBEAT_INFO,
+        PARAM_IPV4_ADDRESS,
+        PARAM_IPV6_ADDRESS,
+        PARAM_STATE_COOKIE,
+        PARAM_UNRECOGNIZED,
+        PARAM_COOKIE_PRESERVATIVE,
+        PARAM_HOST_NAME_ADDRESS,
+        PARAM_SUPPORTED_ADDRESS_TYPES,
+    };
+
     constexpr std::array INIT_PARAMETERS{
         PARAM_IPV4_ADDRESS,
         PARAM_IPV6_ADDRESS,
@@ -130,10 +141,11 @@ namespace {
         size_t next = 0;
         bool framed = walk_tlvs(data, len, [&](uint16_t type, const uint8_t* tlv, uint16_t length) {
             next = static_cast<size_t>(tlv - data) + padded(length);
-            if (!std::ranges::contains(recognized, type)) {
+            if (!std::ranges::contains(KNOWN_PARAMETERS, type)) {
                 if (type & 0x4000) { out.reported.push_back(padded_tlv(tlv, length)); }
                 return (type & 0x8000) != 0;
             }
+            if (!std::ranges::contains(recognized, type)) { return true; }
             if (!decode_parameter(out, type, tlv + 4, length - 4)) { out.errors.push_back({parameter_error::MALFORMED, type}); }
             return true;
         });
