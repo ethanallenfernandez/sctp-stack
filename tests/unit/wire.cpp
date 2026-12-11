@@ -485,39 +485,39 @@ static void test_parameter_scan() {
     const std::vector<uint32_t> one_address{0x01020304};
 
     init_parameters p = parse_init(INIT, {preservative, address});
-    check(p.cookie_preservative_ms == 0x01020304u && p.ipv4_addresses == one_address && p.reported.empty(),
+    check(p.cookie_preservative_ms == 0x01020304u && p.ipv4_addresses == one_address && p.to_report.empty(),
           "INIT: Cookie Preservative and IPv4 Address are recognized");
 
     p = parse_init(INIT, {cookie, address});
-    check(!p.state_cookie && p.ipv4_addresses == one_address && p.reported.empty() && p.errors.empty(),
+    check(!p.state_cookie && p.ipv4_addresses == one_address && p.to_report.empty() && p.errors.empty(),
           "INIT: a State Cookie is known but misplaced: skipped unreported, the address after it processed");
 
     p = parse_init(INIT, {tlv(PARAM_HEARTBEAT_INFO), tlv(PARAM_UNRECOGNIZED), address});
-    check(p.unrecognized_parameters.empty() && p.ipv4_addresses == one_address && p.reported.empty(),
+    check(p.unrecognized_parameters.empty() && p.ipv4_addresses == one_address && p.to_report.empty(),
           "INIT: Heartbeat Info and Unrecognized Parameter are skipped unreported");
 
     p = parse_init(INIT_ACK, {cookie, address});
-    check(p.state_cookie == std::vector<uint8_t>{1, 2, 3, 4} && p.ipv4_addresses == one_address && p.reported.empty(),
+    check(p.state_cookie == std::vector<uint8_t>{1, 2, 3, 4} && p.ipv4_addresses == one_address && p.to_report.empty(),
           "INIT ACK: State Cookie and IPv4 Address are recognized");
 
     p = parse_init(INIT_ACK, {preservative, tlv(PARAM_SUPPORTED_ADDRESS_TYPES, {0, 5}), cookie, address});
     check(!p.cookie_preservative_ms && !p.supported_address_types && p.state_cookie && p.ipv4_addresses == one_address
-              && p.reported.empty() && p.errors.empty(),
+              && p.to_report.empty() && p.errors.empty(),
           "INIT ACK: a Cookie Preservative and Supported Address Types are skipped, the State Cookie after them read");
 
     p = parse_init(INIT, {tlv(0x0020), address});
-    check(p.ipv4_addresses.empty() && p.reported.empty(),
+    check(p.ipv4_addresses.empty() && p.to_report.empty(),
           "00: an unknown type stops the walk unreported");
 
     auto stop_report = tlv(0x4001, {9});
     p = parse_init(INIT, {address, stop_report, preservative});
     check(p.ipv4_addresses == one_address && !p.cookie_preservative_ms
-              && p.reported == std::vector<std::vector<uint8_t>>{tlv(0x4001, {9})},
+              && p.to_report == std::vector<std::vector<uint8_t>>{tlv(0x4001, {9})},
           "01: stops the walk and is reported, padded");
 
     auto skip_report = tlv(0xC001);
     p = parse_init(INIT, {skip_report, address});
-    check(p.ipv4_addresses == one_address && p.reported == std::vector<std::vector<uint8_t>>{skip_report},
+    check(p.ipv4_addresses == one_address && p.to_report == std::vector<std::vector<uint8_t>>{skip_report},
           "11: skipped, reported, and the walk continues");
 }
 

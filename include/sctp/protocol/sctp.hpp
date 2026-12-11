@@ -116,7 +116,7 @@ struct parameter_error {
     uint16_t type;
 };
 
-// INIT and INIT ACK. reported and errors are filled by parsing and never serialized.
+// INIT and INIT ACK. to_report and errors are filled by parsing and never serialized.
 struct init_parameters {
     std::vector<uint32_t> ipv4_addresses;
     std::vector<std::array<uint8_t, 16>> ipv6_addresses;
@@ -124,8 +124,8 @@ struct init_parameters {
     std::optional<std::vector<uint8_t>> host_name;
     std::optional<std::vector<uint16_t>> supported_address_types;
     std::optional<std::vector<uint8_t>> state_cookie;               // opaque: the peer's, or ours as Cookie_Auth serialized it
-    std::vector<std::vector<uint8_t>> unrecognized_parameters;      // each the parameter being reported, padded
-    std::vector<std::vector<uint8_t>> reported;                     // unrecognized parameters to report, as they arrived, padded
+    std::vector<std::vector<uint8_t>> unrecognized_parameters;      // INIT ACK Unrecognized Parameters (§3.3.3): each a whole parameter, padded
+    std::vector<std::vector<uint8_t>> to_report;                    // parameters this chunk carried that we must report (§3.2.1), as they arrived, padded
     std::vector<parameter_error> errors;
 };
 

@@ -20,7 +20,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (chunk.chunk_header.type != INIT && chunk.chunk_header.type != INIT_ACK) {
             continue;
         }
-        for (const auto& tlv : std::get<init_chunk_value>(chunk.chunk_value).parameters.reported) {
+        for (const auto& tlv : std::get<init_chunk_value>(chunk.chunk_value).parameters.to_report) {
             if (tlv.size() % 4 != 0) {
                 std::abort();
             }

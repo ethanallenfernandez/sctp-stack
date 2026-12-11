@@ -142,7 +142,7 @@ namespace {
         bool framed = walk_tlvs(data, len, [&](uint16_t type, const uint8_t* tlv, uint16_t length) {
             next = static_cast<size_t>(tlv - data) + padded(length);
             if (!std::ranges::contains(KNOWN_PARAMETERS, type)) {
-                if (type & 0x4000) { out.reported.push_back(padded_tlv(tlv, length)); }
+                if (type & 0x4000) { out.to_report.push_back(padded_tlv(tlv, length)); }
                 return (type & 0x8000) != 0;
             }
             if (!std::ranges::contains(recognized, type)) { return true; }

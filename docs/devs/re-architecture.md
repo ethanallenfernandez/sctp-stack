@@ -253,10 +253,10 @@ As built, in `include/sctp/protocol/sctp.hpp`:
 
 - `init_chunk_value::parameters` is an `init_parameters`: one field per
   parameter of §3.3.2 and §3.3.3 (a vector for those that repeat, an optional
-  for the rest, the first one kept), `reported` for §3.2.1, and `errors`, each
+  for the rest, the first one kept), `to_report` for §3.2.1, and `errors`, each
   a `parameter_error` of kind `MALFORMED` (a bad length: the parameter is
   ignored) or `MISSING` (an INIT ACK without a State Cookie) with the parameter
-  type. `reported` and `errors` are filled by parsing and never serialized.
+  type. `to_report` and `errors` are filled by parsing and never serialized.
 - `error_cause` is one struct for every cause of §3.3.10: the `code`, and three
   fields each code reads by its shape. `value` holds the single number (Stream
   Identifier, Measure of Staleness, TSN, an Unresolvable Address's parameter
@@ -493,7 +493,7 @@ struct Valid_Init {                 // a parsed INIT that passed validation
     SCTP_Common_Header header;
     init_chunk_value init;
     std::vector<sockaddr_in> addresses;
-    std::vector<std::vector<uint8_t>> reported;   // unrecognized parameters to report
+    std::vector<std::vector<uint8_t>> to_report;  // unrecognized parameters to report
     uint32_t lifespan_increment_ms;
 };
 
@@ -1064,8 +1064,8 @@ archived test that the step makes possible brought back. A test is brought
 back by copying it from `archive/tests/` (or `archive/fuzz/`) to the same path
 in the new tree and changing only its includes, the test-access shim, calls
 to helpers whose signatures changed (`deserialize_state_cookie` now returns
-`std::optional`), and reads of contents that step 4 typed (`causes[0].code`
-becomes a `std::get_if` of the cause's struct; `find_ipv4_addresses(...)`
+`std::optional`), and reads of contents that step 4 typed (a cause's information bytes
+become its decoded `value`, `list` or `data`; `find_ipv4_addresses(...)`
 becomes `parameters.ipv4_addresses`), never what it checks.
 A check that encoded a bug in the archive is changed together with the fix.
 
