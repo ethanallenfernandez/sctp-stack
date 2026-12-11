@@ -7,10 +7,12 @@
 
 namespace {
 
-    void append_addresses(std::vector<uint8_t>& parameters, const std::vector<in_addr>& addresses) {
+    std::vector<uint32_t> host_order(const std::vector<in_addr>& addresses) {
+        std::vector<uint32_t> out;
         for (const in_addr& address : addresses) {
-            append_parameter(parameters, PARAM_IPV4_ADDRESS, reinterpret_cast<const uint8_t*>(&address.s_addr), 4);
+            out.push_back(ntohl(address.s_addr));
         }
+        return out;
     }
 
     SCTP_Packet init_packet(
@@ -20,7 +22,7 @@ namespace {
         uint32_t tag,
         uint32_t initiate_tag,
         uint32_t initial_tsn,
-        std::vector<uint8_t> parameters
+        init_parameters parameters
     ) {
         return build_packet(
             src_port, 
@@ -52,11 +54,10 @@ SCTP_Packet build_init(
     uint32_t cookie_preservative_ms,
     const std::vector<in_addr>& addresses
 ) {
-    std::vector<uint8_t> parameters;
-    append_addresses(parameters, addresses);
+    init_parameters parameters;
+    parameters.ipv4_addresses = host_order(addresses);
     if (cookie_preservative_ms != 0) {
-        std::vector<uint8_t> increment = be32_bytes(cookie_preservative_ms);
-        append_parameter(parameters, PARAM_COOKIE_PRESERVATIVE, increment.data(), increment.size());
+        parameters.cookie_preservative_ms = cookie_preservative_ms;
     }
     return init_packet(INIT, src_port, des_port, 0, initiate_tag, initial_tsn, std::move(parameters));
 }
@@ -71,12 +72,10 @@ SCTP_Packet build_init_ack(
     const std::vector<std::vector<uint8_t>>& unrecognized,
     const std::vector<in_addr>& addresses
 ) {
-    std::vector<uint8_t> parameters;
-    append_parameter(parameters, PARAM_STATE_COOKIE, cookie.data(), cookie.size());
-    append_addresses(parameters, addresses);
-    for (const std::vector<uint8_t>& parameter : unrecognized) {
-        append_parameter(parameters, PARAM_UNRECOGNIZED, parameter.data(), parameter.size());
-    }
+    init_parameters parameters;
+    parameters.state_cookie = cookie;
+    parameters.ipv4_addresses = host_order(addresses);
+    parameters.unrecognized_parameters = unrecognized;
     return init_packet(INIT_ACK, src_port, des_port, peer_tag, initiate_tag, initial_tsn, std::move(parameters));
 }
 
@@ -98,12 +97,12 @@ SCTP_Packet build_plpmtu_probe(
     uint16_t src_port,
     uint16_t des_port,
     uint32_t peer_tag,
-    std::vector<uint8_t> info,
+    heartbeat_chunk_value info,
     uint32_t plpmtu
 ) {
-    size_t heartbeat = SCTP_CHUNK_HEADER_SIZE + padded(4 + info.size());
+    size_t heartbeat = SCTP_CHUNK_HEADER_SIZE + padded(4 + HEARTBEAT_INFO_SIZE);
     size_t used = UDP_HEADER_SIZE + SCTP_COMMON_HEADER_SIZE + heartbeat + SCTP_CHUNK_HEADER_SIZE;
-    SCTP_Packet packet = build_packet(src_port, des_port, peer_tag, HEARTBEAT, heartbeat_chunk_value{std::move(info)});
+    SCTP_Packet packet = build_packet(src_port, des_port, peer_tag, HEARTBEAT, info);
     packet.chunks.push_back(SCTP_Chunk{{PAD, 0, 0}, unknown_chunk_value{std::vector<uint8_t>(plpmtu > used ? plpmtu - used : 0, 0)}});
     return packet;
 }

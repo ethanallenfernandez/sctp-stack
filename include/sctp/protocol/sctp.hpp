@@ -1,9 +1,11 @@
 #ifndef SCTP_HPP
 #define SCTP_HPP
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -105,13 +107,34 @@ struct SCTP_Chunk_Header {
     uint16_t length;
 };
 
+struct parameter_error {
+    enum Kind : uint8_t {
+        MALFORMED,  // its length is wrong for its type or runs past the chunk; it is ignored
+        MISSING,    // a mandatory parameter is absent
+    } kind;
+    uint16_t type;
+};
+
+// INIT and INIT ACK. reported and errors are filled by parsing and never serialized.
+struct init_parameters {
+    std::vector<uint32_t> ipv4_addresses;
+    std::vector<std::array<uint8_t, 16>> ipv6_addresses;
+    std::optional<uint32_t> cookie_preservative_ms;
+    std::optional<std::vector<uint8_t>> host_name;
+    std::optional<std::vector<uint16_t>> supported_address_types;
+    std::optional<std::vector<uint8_t>> state_cookie;               // opaque: the peer's, or ours as Cookie_Auth serialized it
+    std::vector<std::vector<uint8_t>> unrecognized_parameters;      // each the parameter being reported, padded
+    std::vector<std::vector<uint8_t>> reported;                     // unrecognized parameters to report, as they arrived, padded
+    std::vector<parameter_error> errors;
+};
+
 struct init_chunk_value {
     uint32_t initiate_tag;
     uint32_t a_rwnd;
     uint16_t out_streams;
     uint16_t in_streams;
     uint32_t initial_tsn;
-    std::vector<uint8_t> optional_parameters;
+    init_parameters parameters;
 };
 
 struct data_chunk_value {
@@ -145,9 +168,17 @@ struct shutdown_chunk_value {
     uint32_t cumulative_tsn_ack;
 };
 
-// HEARTBEAT and HEARTBEAT ACK
+// Ours: in a HEARTBEAT sent and the HEARTBEAT ACK that answers it.
 struct heartbeat_chunk_value {
-    std::vector<uint8_t> info;
+    uint64_t nonce;
+    uint64_t sent_us;
+    uint32_t address;
+    uint16_t port;
+};
+
+// Chunk value of a received HEARTBEAT kept as raw bytes, sent back unchanged in the HEARTBEAT ACK.
+struct peer_heartbeat_chunk_value {
+    std::vector<uint8_t> tlvs;
 };
 
 struct unknown_chunk_value {
@@ -156,7 +187,9 @@ struct unknown_chunk_value {
 
 struct error_cause {
     uint16_t code;
-    std::vector<uint8_t> info;
+    uint32_t value;                 // Stream Identifier, Measure of Staleness, TSN; Unresolvable Address: parameter type; Unrecognized Chunk: type << 8 | flags
+    std::vector<uint32_t> list;     // Missing Param Types, New Addresses
+    std::vector<uint8_t> data;      // Unresolvable Address: parameter value; Unrecognized Chunk: chunk value; Unrecognized Parameters, each padded; Upper Layer Abort Reason; Additional Information
 };
 
 // ERROR and ABORT
@@ -173,6 +206,7 @@ using Chunk_Value_Type = std::variant<
     error_chunk_value,
     shutdown_chunk_value,
     heartbeat_chunk_value,
+    peer_heartbeat_chunk_value,
     unknown_chunk_value
 >;
 

@@ -57,16 +57,17 @@ void generated(const uint8_t* data, size_t size) {
     src.sin_family = AF_INET;
     src.sin_addr.s_addr = htonl(read32(data + 4));
     src.sin_port = htons(static_cast<uint16_t>(data[8] << 8 | data[9]));
-    init_chunk_value init{};
-    init.initiate_tag = read32(data + 10);
-    init.a_rwnd = read32(data + 14);
-    init.out_streams = static_cast<uint16_t>(data[18] << 8 | data[19]);
-    init.in_streams = static_cast<uint16_t>(data[20] << 8 | data[21]);
-    init.initial_tsn = read32(data + 22);
-    init.optional_parameters.assign(data + 26, data + size);
+    size_t length = SCTP_CHUNK_HEADER_SIZE + size - 10;
+    if (length > UINT16_MAX) {
+        return;
+    }
+    std::vector<uint8_t> datagram(SCTP_COMMON_HEADER_SIZE, 0);
+    datagram.insert(datagram.end(), {INIT, 0, static_cast<uint8_t>(length >> 8), static_cast<uint8_t>(length)});
+    datagram.insert(datagram.end(), data + 10, data + size);
+    init_chunk_value init = std::get<init_chunk_value>(deserialize_sctp_packet(datagram.data(), datagram.size()).chunks.at(0).chunk_value);
 
     std::vector<uint32_t> addresses;
-    for (uint32_t address : find_ipv4_addresses(scan_parameters(init, INIT).recognized)) {
+    for (uint32_t address : init.parameters.ipv4_addresses) {
         if (address != ntohl(src.sin_addr.s_addr) && std::find(addresses.begin(), addresses.end(), address) == addresses.end()) {
             addresses.push_back(address);
         }

@@ -228,16 +228,50 @@ see only structs: neither reads a field out of bytes, sums header sizes or knows
 the byte order. That lets the protocol logic be driven
 with structs alone and the codec be tested and fuzzed on its own.
 
-Getting there (build plan step 4) needs the structs typed all the way down:
+The rule for what stays bytes: what the stack sends back unchanged is never
+decoded. That is the peer's State Cookie in an INIT ACK, the peer's HEARTBEAT,
+and the parameters and chunks reported as unrecognized. Everything else is
+decoded, apart from what the stack cannot interpret: User Data, an Upper Layer
+Abort Reason, the information of a cause with an unknown code. Our own State
+Cookie is the one exception: the peer echoes it, but it stays bytes until
+`Cookie_Auth` has checked the MAC, which covers the exact bytes. Our
+`heartbeat_chunk_value`, also echoed by the peer, has no MAC and is decoded.
+
+Step 4 of the build plan typed the structs all the way down:
 
 | Content | Now | Typed |
 |---|---|---|
 | INIT and INIT ACK parameters | raw TLVs in `optional_parameters`, read with `scan_parameters`, `find_parameter`, `find_ipv4_addresses`, written with `append_parameter` | named fields for each parameter of §3.3.2 and §3.3.3. The parser applies the §3.2.1 stop, skip and report rules by chunk type, and keeps each parameter to report as the raw bytes that arrived, since they are sent back unchanged |
 | State Cookie | bytes in the INIT ACK parameter and the COOKIE ECHO | stays bytes: the one exception. Ours is authenticated over the exact bytes that arrived, so `Cookie_Auth` is its codec: `generate` serializes and signs, `verify` checks the MAC and then decodes. The responder still sees only a `State_Cookie`. The peer's, in an INIT ACK received, is echoed unchanged |
-| HEARTBEAT info | bytes, decoded by a codec in the handlers | in a HEARTBEAT received: the peer's, kept as bytes and returned unchanged (§8.3). In a HEARTBEAT ACK received: ours, decoded |
-| Error causes | `error_cause{code, info bytes}`, read and built in the handlers | a typed value for each cause the stack sends or acts on (Stale Cookie, Invalid Stream Identifier, Unrecognized Parameters, Unresolvable Address, ...); an unknown cause kept as bytes |
+| HEARTBEAT info | bytes, decoded by a codec in the handlers | in a HEARTBEAT received: the peer's, the whole chunk value kept as bytes and returned unchanged (§8.3). In a HEARTBEAT ACK received: ours, decoded |
+| Error causes | `error_cause{code, info bytes}`, read and built in the handlers | one `error_cause` struct whose fields are decoded by code (Stale Cookie, Invalid Stream Identifier, Unrecognized Parameters, Unresolvable Address, ...); an unknown cause kept as bytes |
 | Encoded sizes | header constants summed in places | answered by `wire/`, as `data_chunk_wire_size` already is: DATA bundling under the PMTU, PLPMTU probe padding, SACK fitting |
 | Malformed contents | thrown, or skipped by the reader | recorded in the struct when the RFC answers them rather than dropping the packet, so the protocol code can reply (for example Missing Mandatory Parameter for an INIT ACK without a State Cookie, §3.3.10.2). Only a malformed packet throws |
+
+As built, in `include/sctp/protocol/sctp.hpp`:
+
+- `init_chunk_value::parameters` is an `init_parameters`: one field per
+  parameter of §3.3.2 and §3.3.3 (a vector for those that repeat, an optional
+  for the rest, the first one kept), `reported` for §3.2.1, and `errors`, each
+  a `parameter_error` of kind `MALFORMED` (a bad length: the parameter is
+  ignored) or `MISSING` (an INIT ACK without a State Cookie) with the parameter
+  type. `reported` and `errors` are filled by parsing and never serialized.
+- `error_cause` is one struct for every cause of §3.3.10: the `code`, and three
+  fields each code reads by its shape. `value` holds the single number (Stream
+  Identifier, Measure of Staleness, TSN, an Unresolvable Address's parameter
+  type, an Unrecognized Chunk's type and flags); `list` the numbers that repeat
+  (Missing Param Types, New Addresses); `data` the bytes carried unchanged. The
+  codec is a `switch` on the code. An unknown code keeps its information in
+  `data`, so nothing a peer sends is lost on its way to the ULP. A cause of a
+  known code whose information does not decode is dropped, so a field is never
+  read from a cause that did not decode.
+- Heartbeat chunk values are split by who wrote the info.
+  `heartbeat_chunk_value` is ours (nonce, send time, then the destination
+  address and port, all in host order, 22 bytes on the wire): in a HEARTBEAT we
+  send and the HEARTBEAT ACK that answers it. `peer_heartbeat_chunk_value` is
+  the peer's: the whole chunk value of a HEARTBEAT received, which §8.3 echoes
+  with every TLV unchanged in the HEARTBEAT ACK. A received HEARTBEAT ACK whose Heartbeat Info is not 22 bytes
+  cannot be ours and is dropped.
 
 ### Endpoint modules
 
@@ -1027,9 +1061,11 @@ The new tree is built bottom-up in the order below, referencing the old logic in
 `make test` passing, the new unit or harness tests for what it added, and every
 archived test that the step makes possible brought back. A test is brought
 back by copying it from `archive/tests/` (or `archive/fuzz/`) to the same path
-in the new tree and changing only its includes, the test-access shim, and calls
-to helpers whose signatures changed (`find_parameter` and
-`deserialize_state_cookie` now return `std::optional`), never what it checks.
+in the new tree and changing only its includes, the test-access shim, calls
+to helpers whose signatures changed (`deserialize_state_cookie` now returns
+`std::optional`), and reads of contents that step 4 typed (`causes[0].code`
+becomes a `std::get_if` of the cause's struct; `find_ipv4_addresses(...)`
+becomes `parameters.ipv4_addresses`), never what it checks.
 A check that encoded a bug in the archive is changed together with the fix.
 
 ### Known failures

@@ -8,6 +8,275 @@
 #include <stdexcept>
 #include <utility>
 
+// ---- TLVS ---------------------------------------------------------------
+
+namespace {
+
+    bool walk_tlvs(const uint8_t* data, size_t len, auto visit) {
+        for (size_t offset = 0; offset + 4 <= len; offset += padded(read_be16(data + offset + 2))) {
+            uint16_t length = read_be16(data + offset + 2);
+            if (length < 4 || length > len - offset) {
+                return false;
+            }
+            if (!visit(read_be16(data + offset), data + offset, length)) {
+                break;
+            }
+        }
+        return true;
+    }
+
+    // The length of a whole TLV or chunk copied into a cause, which may or may not carry its padding.
+    std::optional<uint16_t> embedded_length(const uint8_t* data, size_t size) {
+        if (size < 4) { return std::nullopt; }
+        uint16_t length = read_be16(data + 2);
+        if (length < 4 || length > size || padded(length) < size) { return std::nullopt; }
+        return length;
+    }
+
+    std::vector<uint8_t> padded_tlv(const uint8_t* tlv, uint16_t length) {
+        std::vector<uint8_t> whole(tlv, tlv + length);
+        whole.resize(padded(length), 0);
+        return whole;
+    }
+
+    void append_parameter(std::vector<uint8_t>& out, uint16_t type, const uint8_t* value, size_t len) {
+        size_t total = 4 + len;
+        if (total > UINT16_MAX) { throw std::length_error("parameter too long"); }
+        append_be16(out, type);
+        append_be16(out, static_cast<uint16_t>(total));
+        out.insert(out.end(), value, value + len);
+        out.resize(out.size() + padded(total) - total, 0);
+    }
+
+    void append_parameter(std::vector<uint8_t>& out, uint16_t type, const std::vector<uint8_t>& value) {
+        append_parameter(out, type, value.data(), value.size());
+    }
+
+}
+
+// ---- PARAMETERS ---------------------------------------------------------
+
+namespace {
+
+    constexpr std::array INIT_PARAMETERS{
+        PARAM_IPV4_ADDRESS,
+        PARAM_IPV6_ADDRESS,
+        PARAM_COOKIE_PRESERVATIVE,
+        PARAM_HOST_NAME_ADDRESS,
+        PARAM_SUPPORTED_ADDRESS_TYPES,
+    };
+
+    constexpr std::array INIT_ACK_PARAMETERS{
+        PARAM_STATE_COOKIE,
+        PARAM_IPV4_ADDRESS,
+        PARAM_IPV6_ADDRESS,
+        PARAM_UNRECOGNIZED,
+        PARAM_HOST_NAME_ADDRESS,
+    };
+
+    // False when the value's length is wrong for its type. A repeat of a single-valued parameter is ignored.
+    bool decode_parameter(
+        init_parameters& out,
+        uint16_t type,
+        const uint8_t* value,
+        size_t size
+    ) {
+        switch (type) {
+            case PARAM_IPV4_ADDRESS:
+                if (size != 4) { return false; }
+                out.ipv4_addresses.push_back(read_be32(value));
+                return true;
+            case PARAM_IPV6_ADDRESS: {
+                if (size != 16) { return false; }
+                std::array<uint8_t, 16> address;
+                std::copy_n(value, 16, address.begin());
+                out.ipv6_addresses.push_back(address);
+                return true;
+            }
+            case PARAM_COOKIE_PRESERVATIVE:
+                if (size != 4) { return false; }
+                if (!out.cookie_preservative_ms) { out.cookie_preservative_ms = read_be32(value); }
+                return true;
+            case PARAM_HOST_NAME_ADDRESS:
+                if (!out.host_name) { out.host_name.emplace(value, value + size); }
+                return true;
+            case PARAM_SUPPORTED_ADDRESS_TYPES:
+                if (size % 2 != 0) { return false; }
+                if (!out.supported_address_types) {
+                    out.supported_address_types.emplace();
+                    for (size_t i = 0; i < size; i += 2) {
+                        out.supported_address_types->push_back(read_be16(value + i));
+                    }
+                }
+                return true;
+            case PARAM_STATE_COOKIE:
+                if (!out.state_cookie) { out.state_cookie.emplace(value, value + size); }
+                return true;
+            case PARAM_UNRECOGNIZED:
+                out.unrecognized_parameters.emplace_back(value, value + size);
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    init_parameters deserialize_parameters(
+        Chunk_Type chunk,
+        const uint8_t* data,
+        size_t len
+    ) {
+        std::span<const Param_Type> recognized = chunk == INIT ? std::span<const Param_Type>{INIT_PARAMETERS} : INIT_ACK_PARAMETERS;
+        init_parameters out;
+        size_t next = 0;
+        bool framed = walk_tlvs(data, len, [&](uint16_t type, const uint8_t* tlv, uint16_t length) {
+            next = static_cast<size_t>(tlv - data) + padded(length);
+            if (!std::ranges::contains(recognized, type)) {
+                if (type & 0x4000) { out.reported.push_back(padded_tlv(tlv, length)); }
+                return (type & 0x8000) != 0;
+            }
+            if (!decode_parameter(out, type, tlv + 4, length - 4)) { out.errors.push_back({parameter_error::MALFORMED, type}); }
+            return true;
+        });
+        if (!framed) { out.errors.push_back({parameter_error::MALFORMED, read_be16(data + next)}); }
+        if (chunk == INIT_ACK && !out.state_cookie) { out.errors.push_back({parameter_error::MISSING, PARAM_STATE_COOKIE}); }
+        return out;
+    }
+
+    void serialize_parameters(const init_parameters& parameters, std::vector<uint8_t>& out) {
+        if (parameters.state_cookie) {
+            append_parameter(out, PARAM_STATE_COOKIE, *parameters.state_cookie);
+        }
+        for (uint32_t address : parameters.ipv4_addresses) {
+            append_parameter(out, PARAM_IPV4_ADDRESS, be32_bytes(address));
+        }
+        for (const std::array<uint8_t, 16>& address : parameters.ipv6_addresses) {
+            append_parameter(out, PARAM_IPV6_ADDRESS, address.data(), address.size());
+        }
+        if (parameters.cookie_preservative_ms) {
+            append_parameter(out, PARAM_COOKIE_PRESERVATIVE, be32_bytes(*parameters.cookie_preservative_ms));
+        }
+        if (parameters.host_name) {
+            append_parameter(out, PARAM_HOST_NAME_ADDRESS, *parameters.host_name);
+        }
+        if (parameters.supported_address_types) {
+            std::vector<uint8_t> types;
+            for (uint16_t type : *parameters.supported_address_types) {
+                append_be16(types, type);
+            }
+            append_parameter(out, PARAM_SUPPORTED_ADDRESS_TYPES, types);
+        }
+        for (const std::vector<uint8_t>& parameter : parameters.unrecognized_parameters) {
+            append_parameter(out, PARAM_UNRECOGNIZED, parameter);
+        }
+    }
+
+}
+
+// ---- ERROR CAUSES -------------------------------------------------------
+
+namespace {
+
+    void serialize_cause(const error_cause& cause, std::vector<uint8_t>& out) {
+        std::vector<uint8_t> info;
+        switch (cause.code) {
+            case CAUSE_INVALID_STREAM_ID:
+                append_be16(info, static_cast<uint16_t>(cause.value));
+                append_be16(info, 0);
+                break;
+            case CAUSE_MISSING_MANDATORY_PARAM:
+                append_be32(info, static_cast<uint32_t>(cause.list.size()));
+                for (uint32_t type : cause.list) {
+                    append_be16(info, static_cast<uint16_t>(type));
+                }
+                break;
+            case CAUSE_STALE_COOKIE:
+            case CAUSE_NO_USER_DATA:
+                append_be32(info, cause.value);
+                break;
+            case CAUSE_UNRESOLVABLE_ADDRESS:
+                append_parameter(info, static_cast<uint16_t>(cause.value), cause.data);
+                break;
+            case CAUSE_UNRECOGNIZED_CHUNK: {
+                size_t length = SCTP_CHUNK_HEADER_SIZE + cause.data.size();
+                if (length > UINT16_MAX) { throw std::length_error("unrecognized chunk too long"); }
+                append_be16(info, static_cast<uint16_t>(cause.value));
+                append_be16(info, static_cast<uint16_t>(length));
+                info.append_range(cause.data);
+                break;
+            }
+            case CAUSE_RESTART_WITH_NEW_ADDRESSES:
+                for (uint32_t address : cause.list) {
+                    append_parameter(info, PARAM_IPV4_ADDRESS, be32_bytes(address));
+                }
+                break;
+            default:
+                info.append_range(cause.data);
+                break;
+        }
+        append_parameter(out, cause.code, info);
+    }
+
+    std::optional<error_cause> deserialize_cause(
+        uint16_t code,
+        const uint8_t* info,
+        size_t size
+    ) {
+        error_cause cause{code, 0, {}, {}};
+        switch (code) {
+            case CAUSE_INVALID_STREAM_ID:
+                if (size != 4) { return std::nullopt; }
+                cause.value = read_be16(info);                  // Stream Identifier
+                return cause;
+            case CAUSE_MISSING_MANDATORY_PARAM:
+                if (size < 4 || size != 4 + 2 * size_t{read_be32(info)}) { return std::nullopt; }
+                for (size_t i = 4; i < size; i += 2) {
+                    cause.list.push_back(read_be16(info + i));  // Missing Param Type
+                }
+                return cause;
+            case CAUSE_STALE_COOKIE:
+            case CAUSE_NO_USER_DATA:
+                if (size != 4) { return std::nullopt; }
+                cause.value = read_be32(info);                  // Measure of Staleness (usec.), TSN value
+                return cause;
+            case CAUSE_UNRESOLVABLE_ADDRESS:
+            case CAUSE_UNRECOGNIZED_CHUNK: {
+                std::optional<uint16_t> length = embedded_length(info, size);
+                if (!length) { return std::nullopt; }
+                cause.value = read_be16(info);                  // parameter type, or chunk type and flags
+                cause.data.assign(info + 4, info + *length);    // parameter value, or chunk value
+                return cause;
+            }
+            case CAUSE_OUT_OF_RESOURCE:
+            case CAUSE_INVALID_MANDATORY_PARAM:
+            case CAUSE_COOKIE_WHILE_SHUTTING_DOWN:
+                if (size != 0) { return std::nullopt; }
+                return cause;
+            case CAUSE_UNRECOGNIZED_PARAMS: {
+                bool framed = walk_tlvs(info, size, [&](uint16_t, const uint8_t* tlv, uint16_t length) {
+                    cause.data.append_range(padded_tlv(tlv, length));
+                    return true;
+                });
+                if (!framed) { return std::nullopt; }
+                return cause;
+            }
+            case CAUSE_RESTART_WITH_NEW_ADDRESSES: {
+                bool ipv4 = true;
+                bool framed = walk_tlvs(info, size, [&](uint16_t type, const uint8_t* tlv, uint16_t length) {
+                    ipv4 = type == PARAM_IPV4_ADDRESS && length == 8;
+                    if (ipv4) { cause.list.push_back(read_be32(tlv + 4)); }
+                    return ipv4;
+                });
+                if (!framed || !ipv4) { return std::nullopt; }
+                return cause;
+            }
+            default:
+                cause.data.assign(info, info + size);           // Upper Layer Abort Reason, Additional Information, or any other cause's information
+                return cause;
+        }
+    }
+
+}
+
 // ---- PACKETS ------------------------------------------------------------
 
 namespace {
@@ -54,7 +323,27 @@ namespace {
         }
     }
 
-    Chunk_Value_Type deserialize_chunk_value(const SCTP_Chunk_Header& header, const uint8_t* data, size_t len) {
+    void serialize_heartbeat(const heartbeat_chunk_value& heartbeat, std::vector<uint8_t>& out) {
+        std::vector<uint8_t> value;
+        append_be32(value, static_cast<uint32_t>(heartbeat.nonce >> 32));
+        append_be32(value, static_cast<uint32_t>(heartbeat.nonce));
+        append_be32(value, static_cast<uint32_t>(heartbeat.sent_us >> 32));
+        append_be32(value, static_cast<uint32_t>(heartbeat.sent_us));
+        append_be32(value, heartbeat.address);
+        append_be16(value, heartbeat.port);
+        append_parameter(out, PARAM_HEARTBEAT_INFO, value);
+    }
+
+    heartbeat_chunk_value deserialize_heartbeat(const uint8_t* data) {
+        return heartbeat_chunk_value{
+            uint64_t{read_be32(data)} << 32 | read_be32(data + 4),      // nonce
+            uint64_t{read_be32(data + 8)} << 32 | read_be32(data + 12), // sent_us
+            read_be32(data + 16),                                       // address
+            read_be16(data + 20)                                        // port
+        };
+    }
+
+    std::optional<Chunk_Value_Type> deserialize_chunk_value(const SCTP_Chunk_Header& header, const uint8_t* data, size_t len) {
         switch (header.type) {
             case INIT:
             case INIT_ACK:
@@ -65,7 +354,7 @@ namespace {
                     read_be16(data + 8),        // Number of Outbound Streams
                     read_be16(data + 10),       // Number of Inbound Streams
                     read_be32(data + 12),       // Initial TSN
-                    {data + 16, data + len}     // Optional/Variable-Length Parameters
+                    deserialize_parameters(header.type, data + 16, len - 16)    // Optional/Variable-Length Parameters
                 };
             case DATA:
                 if (len < 12) { throw std::runtime_error("DATA chunk too short"); }
@@ -81,20 +370,31 @@ namespace {
                 return deserialize_sack(data, len);
             case HEARTBEAT:
             case HEARTBEAT_ACK: {
-                std::optional<std::vector<uint8_t>> info = find_parameter({data, data + len}, PARAM_HEARTBEAT_INFO);
+                const uint8_t* info = nullptr;
+                uint16_t length = 0;
+                walk_tlvs(data, len, [&](uint16_t type, const uint8_t* tlv, uint16_t tlv_length) {
+                    if (type == PARAM_HEARTBEAT_INFO) {
+                        info = tlv + 4;
+                        length = tlv_length - 4;
+                    }
+                    return !info;
+                });
                 if (!info) { throw std::runtime_error("HEARTBEAT chunk has no Heartbeat Info parameter"); }
-                return heartbeat_chunk_value{
-                    std::move(*info)            // Sender-Specific Heartbeat Info
-                };
+                if (header.type == HEARTBEAT) {
+                    return peer_heartbeat_chunk_value{
+                        {data, data + len}      // Heartbeat Information TLV and any other TLVs
+                    };
+                }
+                if (length != HEARTBEAT_INFO_SIZE) { return std::nullopt; }
+                return deserialize_heartbeat(info);     // Sender-Specific Heartbeat Info
             }
             case ABORT:
             case OP_ERROR: {
                 error_chunk_value error;
                 bool ok = walk_tlvs(data, len, [&](uint16_t code, const uint8_t* cause, uint16_t length) {
-                    error.causes.push_back({
-                        code,                           // Cause Code
-                        {cause + 4, cause + length}     // Cause-Specific Information
-                    });
+                    if (std::optional<error_cause> decoded = deserialize_cause(code, cause + 4, length - 4)) {
+                        error.causes.push_back(std::move(*decoded));
+                    }
                     return true;
                 });
                 if (!ok) { throw std::runtime_error("error cause has a bad length"); }
@@ -131,7 +431,7 @@ namespace {
                 append_be16(out, init.out_streams);
                 append_be16(out, init.in_streams);
                 append_be32(out, init.initial_tsn);
-                out.append_range(init.optional_parameters);
+                serialize_parameters(init.parameters, out);
                 break;
             }
             case DATA: {
@@ -147,15 +447,17 @@ namespace {
                 serialize_sack(std::get<sack_chunk_value>(value), out);
                 break;
             case HEARTBEAT:
-            case HEARTBEAT_ACK: {
-                const auto& info = std::get<heartbeat_chunk_value>(value).info;
-                append_parameter(out, PARAM_HEARTBEAT_INFO, info.data(), info.size());
+            case HEARTBEAT_ACK:
+                if (const auto* ours = std::get_if<heartbeat_chunk_value>(&value)) {
+                    serialize_heartbeat(*ours, out);
+                } else {
+                    out.append_range(std::get<peer_heartbeat_chunk_value>(value).tlvs);
+                }
                 break;
-            }
             case ABORT:
             case OP_ERROR:
                 for (const error_cause& cause : std::get<error_chunk_value>(value).causes) {
-                    append_parameter(out, cause.code, cause.info.data(), cause.info.size());
+                    serialize_cause(cause, out);
                 }
                 break;
             case SHUTDOWN:
@@ -201,19 +503,25 @@ SCTP_Packet deserialize_sctp_packet(const uint8_t* data, size_t len) {
         },
         {}                                  // Chunks, filled below
     };
+    
+    // Fill in chunks
     for (size_t offset = SCTP_COMMON_HEADER_SIZE; len - offset >= SCTP_CHUNK_HEADER_SIZE;) {
         SCTP_Chunk_Header header{
             static_cast<Chunk_Type>(data[offset]),  // Chunk Type
             data[offset + 1],                       // Chunk Flags
             read_be16(data + offset + 2)            // Chunk Length
         };
+
         if (header.length < SCTP_CHUNK_HEADER_SIZE) { throw std::runtime_error("chunk length below the chunk header"); }
         if (header.length > len - offset) { break; }
+
         const uint8_t* body = data + offset + SCTP_CHUNK_HEADER_SIZE;
-        packet.chunks.push_back({
-            header,                                                                     // Chunk Header
-            deserialize_chunk_value(header, body, header.length - SCTP_CHUNK_HEADER_SIZE)  // Chunk Value
-        });
+        if (std::optional<Chunk_Value_Type> value = deserialize_chunk_value(header, body, header.length - SCTP_CHUNK_HEADER_SIZE)) {
+            packet.chunks.push_back({
+                header,                     // Chunk Header
+                std::move(*value)           // Chunk Value
+            });
+        }
         offset = std::min(len, offset + padded(header.length));
     }
     return packet;
@@ -230,89 +538,6 @@ std::vector<uint8_t> serialize_sctp_packet(const SCTP_Packet& pkt) {
     }
     sctp_write_wire_checksum(out.data(), calculate_sctp_checksum(out.data(), out.size()));
     return out;
-}
-
-// ---- PARAMETERS ---------------------------------------------------------
-
-namespace {
-
-    constexpr std::array INIT_PARAMETERS{
-        PARAM_IPV4_ADDRESS,
-        PARAM_IPV6_ADDRESS,
-        PARAM_COOKIE_PRESERVATIVE,
-        PARAM_HOST_NAME_ADDRESS,
-        PARAM_SUPPORTED_ADDRESS_TYPES,
-    };
-
-    constexpr std::array INIT_ACK_PARAMETERS{
-        PARAM_STATE_COOKIE,
-        PARAM_IPV4_ADDRESS,
-        PARAM_IPV6_ADDRESS,
-        PARAM_UNRECOGNIZED,
-        PARAM_HOST_NAME_ADDRESS,
-    };
-
-    std::span<const Param_Type> parameters_of(Chunk_Type type) {
-        switch (type) {
-            case INIT: return INIT_PARAMETERS;
-            case INIT_ACK: return INIT_ACK_PARAMETERS;
-            default: throw std::invalid_argument("only INIT and INIT ACK carry parameters to scan");
-        }
-    }
-
-}
-
-void append_parameter(std::vector<uint8_t>& out, uint16_t type, const uint8_t* value, size_t len) {
-    size_t total = 4 + len;
-    if (total > UINT16_MAX) {
-        throw std::length_error("parameter too long");
-    }
-    append_be16(out, type);
-    append_be16(out, static_cast<uint16_t>(total));
-    out.insert(out.end(), value, value + len);
-    out.resize(out.size() + padded(total) - total, 0);
-}
-
-std::optional<std::vector<uint8_t>> find_parameter(const std::vector<uint8_t>& params, uint16_t type) {
-    std::optional<std::vector<uint8_t>> found;
-    walk_tlvs(params.data(), params.size(), [&](uint16_t candidate, const uint8_t* tlv, uint16_t length) {
-        if (candidate == type) {
-            found.emplace(tlv + 4, tlv + length);
-        }
-        return !found;
-    });
-    return found;
-}
-
-std::vector<uint32_t> find_ipv4_addresses(const std::vector<uint8_t>& params) {
-    std::vector<uint32_t> addresses;
-    walk_tlvs(params.data(), params.size(), [&](uint16_t type, const uint8_t* tlv, uint16_t length) {
-        if (type == PARAM_IPV4_ADDRESS && length == 8) {
-            addresses.push_back(read_be32(tlv + 4));
-        }
-        return true;
-    });
-    return addresses;
-}
-
-Parameter_Scan scan_parameters(const init_chunk_value& chunk, Chunk_Type type) {
-    std::span<const Param_Type> recognized = parameters_of(type);
-    const std::vector<uint8_t>& params = chunk.optional_parameters;
-    const uint8_t* end = params.data() + params.size();
-    Parameter_Scan scan;
-    walk_tlvs(params.data(), params.size(), [&](uint16_t candidate, const uint8_t* tlv, uint16_t length) {
-        if (std::ranges::contains(recognized, candidate)) {
-            scan.recognized.insert(scan.recognized.end(), tlv, tlv + std::min(padded(length), size_t(end - tlv)));
-            return true;
-        }
-        if (candidate & 0x4000) {
-            std::vector<uint8_t> whole(tlv, tlv + length);
-            whole.resize(padded(length), 0);
-            scan.reported.push_back(std::move(whole));
-        }
-        return (candidate & 0x8000) != 0;
-    });
-    return scan;
 }
 
 // ---- STATE COOKIE -------------------------------------------------------

@@ -51,7 +51,7 @@ SCTP_Packet build_plpmtu_probe(
     uint16_t src_port,
     uint16_t des_port,
     uint32_t peer_tag,
-    std::vector<uint8_t> info,
+    heartbeat_chunk_value info,
     uint32_t plpmtu
 );
 

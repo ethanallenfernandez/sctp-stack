@@ -13,37 +13,17 @@
 
 // Throws std::runtime_error on a malformed packet. A partial chunk at the end
 // is dropped along with anything after it; the chunks before it are kept.
+// Contents the protocol answers do not throw: a bad INIT or INIT ACK parameter
+// is listed in init_parameters::errors, a cause of a known code that does not
+// decode is dropped, and so is a HEARTBEAT ACK that does not carry our
+// Heartbeat Info.
 SCTP_Packet deserialize_sctp_packet(const uint8_t* data, size_t len);
 
 // Throws std::length_error for a chunk or parameter too long to encode, and
 // std::invalid_argument for a SACK that cannot be encoded.
 std::vector<uint8_t> serialize_sctp_packet(const SCTP_Packet& pkt);
 
-// ---- PARAMETERS ---------------------------------------------------------
-
-bool walk_tlvs(const uint8_t* data, size_t len, auto visit) {
-    for (size_t offset = 0; offset + 4 <= len; offset += padded(read_be16(data + offset + 2))) {
-        uint16_t length = read_be16(data + offset + 2);
-        if (length < 4 || length > len - offset) {
-            return false;
-        }
-        if (!visit(read_be16(data + offset), data + offset, length)) {
-            break;
-        }
-    }
-    return true;
-}
-
-void append_parameter(std::vector<uint8_t>& out, uint16_t type, const uint8_t* value, size_t len);
-std::optional<std::vector<uint8_t>> find_parameter(const std::vector<uint8_t>& params, uint16_t type);
-std::vector<uint32_t> find_ipv4_addresses(const std::vector<uint8_t>& params);
-
-struct Parameter_Scan {
-    std::vector<uint8_t> recognized;
-    std::vector<std::vector<uint8_t>> reported;
-};
-
-Parameter_Scan scan_parameters(const init_chunk_value& chunk, Chunk_Type type);
+constexpr size_t HEARTBEAT_INFO_SIZE = 22;
 
 // ---- STATE COOKIE -------------------------------------------------------
 

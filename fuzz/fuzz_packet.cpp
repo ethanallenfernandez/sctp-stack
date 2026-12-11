@@ -1,7 +1,7 @@
 // libFuzzer target for everything a received datagram is parsed by before any
-// handler sees it: the packet and chunk codec, then the parameter walkers run
-// over each INIT and INIT ACK. Whatever parses must also serialize and parse
-// back to the same chunks.
+// handler sees it: the packet and chunk codec, including the parameters, causes
+// and Heartbeat Info inside. Whatever parses must also serialize and parse back
+// to the same chunks.
 
 #include "wire/serialize.hpp"
 
@@ -20,14 +20,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (chunk.chunk_header.type != INIT && chunk.chunk_header.type != INIT_ACK) {
             continue;
         }
-        Parameter_Scan scan = scan_parameters(std::get<init_chunk_value>(chunk.chunk_value), chunk.chunk_header.type);
-        for (const auto& tlv : scan.reported) {
+        for (const auto& tlv : std::get<init_chunk_value>(chunk.chunk_value).parameters.reported) {
             if (tlv.size() % 4 != 0) {
                 std::abort();
             }
         }
-        find_parameter(scan.recognized, PARAM_STATE_COOKIE);
-        find_ipv4_addresses(scan.recognized);
     }
 
     std::vector<uint8_t> wire;
