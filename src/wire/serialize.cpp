@@ -306,12 +306,10 @@ namespace {
         };
         const uint8_t* p = data + 12;
         for (size_t i = 0; i < gaps; ++i, p += 4) {
-            sack_gap_ack_block block{
+            sack.gap_ack_blocks.push_back({
                 read_be16(p),       // Gap Ack Block Start
                 read_be16(p + 2)    // Gap Ack Block End
-            };
-            if (block.start == 0 || block.end < block.start || (i > 0 && block.start <= sack.gap_ack_blocks.back().end)) { throw std::runtime_error("SACK chunk has an invalid Gap Ack Block"); }
-            sack.gap_ack_blocks.push_back(block);
+            });
         }
         for (size_t i = 0; i < duplicates; ++i, p += 4) {
             sack.duplicate_tsns.push_back(read_be32(p));

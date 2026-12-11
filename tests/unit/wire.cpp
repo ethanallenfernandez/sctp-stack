@@ -9,6 +9,7 @@
 #include "wire/builders.hpp"
 #include "wire/serialize.hpp"
 #include <sctp/protocol/sctp.hpp>
+#include <sctp/protocol/tsn.hpp>
 
 #include <algorithm>
 #include <numeric>
@@ -242,6 +243,28 @@ static void test_sack_without_blocks() {
           "Cumulative TSN Ack and a_rwnd decode");
     check(sack.gap_ack_blocks.empty() && sack.duplicate_tsns.empty(),
           "no Gap Ack Blocks or Duplicate TSNs");
+}
+
+static void test_sack_odd_blocks_are_kept() {
+    std::printf("SACK Gap Ack Blocks are kept as they arrived:\n");
+
+    const std::vector<uint8_t> w = {
+        0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0,
+        3, 0, 0x00, 0x1C,
+        0, 0, 0, 10,
+        0, 0, 0xFF, 0xFF,
+        0x00, 0x03, 0x00, 0x00,
+        0, 5, 0, 7,     // in order
+        0, 2, 0, 6,     // overlaps and precedes the one before
+        0, 4, 0, 3,     // end before start
+    };
+    SCTP_Packet packet = deserialize_sctp_packet(w.data(), w.size());
+    const auto& sack = std::get<sack_chunk_value>(packet.chunks[0].chunk_value);
+    check(sack.cumulative_tsn_ack == 10 && sack.gap_ack_blocks.size() == 3
+              && sack.gap_ack_blocks[1].start == 2 && sack.gap_ack_blocks[2].end == 3,
+          "unordered, overlapping and empty blocks decode unchanged");
+    check(sack_acknowledges(sack, 12) && sack_acknowledges(sack, 17) && !sack_acknowledges(sack, 18) && !sack_acknowledges(sack, 11),
+          "an empty block acknowledges nothing, the others whatever they cover");
 }
 
 static void test_malformed_input_is_rejected() {
@@ -636,6 +659,7 @@ int main() {
     test_data_flags();
     test_sack_wire_layout();
     test_sack_without_blocks();
+    test_sack_odd_blocks_are_kept();
     test_malformed_input_is_rejected();
     test_partial_chunk_is_dropped();
     test_parameter_scan();
