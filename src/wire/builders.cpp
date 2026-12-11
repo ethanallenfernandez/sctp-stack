@@ -83,14 +83,9 @@ SCTP_Packet build_data(
     uint16_t src_port,
     uint16_t des_port,
     uint32_t peer_tag,
-    std::vector<data_chunk_value> chunks
+    std::vector<SCTP_Chunk> chunks
 ) {
-    SCTP_Packet packet{{src_port, des_port, peer_tag, 0}, {}};
-    for (data_chunk_value& data : chunks) {
-        uint8_t flags = data.flags;
-        packet.chunks.push_back(SCTP_Chunk{{DATA, flags, 0}, std::move(data)});
-    }
-    return packet;
+    return SCTP_Packet{{src_port, des_port, peer_tag, 0}, std::move(chunks)};
 }
 
 SCTP_Packet build_plpmtu_probe(

@@ -363,8 +363,7 @@ namespace {
                     read_be16(data + 4),        // Stream Identifier S
                     read_be16(data + 6),        // Stream Sequence Number n
                     read_be32(data + 8),        // Payload Protocol Identifier
-                    {data + 12, data + len},    // User Data
-                    static_cast<uint8_t>(header.flag & (DATA_FLAG_U | DATA_FLAG_B | DATA_FLAG_E))   // U, B and E bits
+                    {data + 12, data + len}     // User Data
                 };
             case SACK:
                 return deserialize_sack(data, len);

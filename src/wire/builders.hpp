@@ -43,7 +43,7 @@ SCTP_Packet build_data(
     uint16_t src_port, 
     uint16_t des_port, 
     uint32_t peer_tag, 
-    std::vector<data_chunk_value> chunks
+    std::vector<SCTP_Chunk> chunks
 );
 
 // A HEARTBEAT padded with a PAD chunk so the UDP datagram is exactly plpmtu bytes, which must be a multiple of 4.

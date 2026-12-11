@@ -65,6 +65,7 @@ constexpr uint8_t CHUNK_FLAG_T_BIT = 0x01;
 constexpr uint8_t DATA_FLAG_E = 0x01;
 constexpr uint8_t DATA_FLAG_B = 0x02;
 constexpr uint8_t DATA_FLAG_U = 0x04;
+constexpr uint8_t DATA_FLAG_I = 0x08;
 
 enum Param_Type : uint16_t {
     PARAM_HEARTBEAT_INFO = 1,
@@ -143,7 +144,6 @@ struct data_chunk_value {
     uint16_t stream_seq_num;
     uint32_t payload_protocal;
     std::vector<uint8_t> user_data;
-    uint8_t flags{DATA_FLAG_B | DATA_FLAG_E};
 };
 
 struct sack_gap_ack_block {
