@@ -31,6 +31,8 @@ public:
         const sockaddr_in& src,
         uint32_t local_tag,
         uint32_t local_tsn,
+        uint16_t local_out_streams,
+        uint16_t local_in_streams,
         uint32_t local_tie_tag,
         uint32_t peer_tie_tag,
         uint32_t lifespan_increment_ms,

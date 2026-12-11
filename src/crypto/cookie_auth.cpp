@@ -1,7 +1,6 @@
 #include "crypto/cookie_auth.hpp"
 
 #include "crypto/hmac.hpp"
-#include "wire/builders.hpp"
 #include "wire/serialize.hpp"
 
 #include <algorithm>
@@ -51,13 +50,15 @@ const uint8_t* Cookie_Auth::secret_for(uint8_t wanted_generation) const {
 }
 
 // The ports are kept as the INIT carried them, which is also how the COOKIE ECHO carries them,
-// so verify compares them unswapped. The stream counts are what we advertised, not yet negotiated.
+// so verify compares them unswapped. The stream counts are what the INIT ACK advertises, not yet negotiated.
 std::vector<uint8_t> Cookie_Auth::generate(
     const SCTP_Common_Header& header,
     const init_chunk_value& init,
     const sockaddr_in& src,
     uint32_t local_tag,
     uint32_t local_tsn,
+    uint16_t local_out_streams,
+    uint16_t local_in_streams,
     uint32_t local_tie_tag,
     uint32_t peer_tie_tag,
     uint32_t lifespan_increment_ms,
@@ -83,8 +84,8 @@ std::vector<uint8_t> Cookie_Auth::generate(
         .local_initial_tsn = local_tsn,
         .peer_initial_tsn = init.initial_tsn,
         .peer_a_rwnd = init.a_rwnd,
-        .local_out_streams = LOCAL_OUT_STREAMS,
-        .local_in_streams = LOCAL_MAX_IN_STREAMS,
+        .local_out_streams = local_out_streams,
+        .local_in_streams = local_in_streams,
         .peer_out_streams = init.out_streams,
         .peer_in_streams = init.in_streams,
         .local_tie_tag = local_tie_tag,

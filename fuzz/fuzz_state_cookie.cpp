@@ -73,7 +73,7 @@ void generated(const uint8_t* data, size_t size) {
         }
     }
     uint32_t local_tag = init.initiate_tag ^ 0x5A5A5A5A;
-    std::vector<uint8_t> cookie = authorizer.generate(header, init, src, local_tag, ~init.initial_tsn, 0, 0, 0, addresses, NOW);
+    std::vector<uint8_t> cookie = authorizer.generate(header, init, src, local_tag, ~init.initial_tsn, init.in_streams, init.out_streams, 0, 0, 0, addresses, NOW);
 
     header.verification_tag = local_tag;
     sockaddr_in from = src;
@@ -83,7 +83,8 @@ void generated(const uint8_t* data, size_t size) {
     Cookie_Check out = authorizer.verify(cookie, header, from, NOW);
     if (out.result != Cookie_Result::VALID
             || out.cookie.peer_addresses != addresses || out.cookie.peer_ver_tag != init.initiate_tag
-            || out.cookie.peer_initial_tsn != init.initial_tsn || out.cookie.peer_in_streams != init.in_streams) {
+            || out.cookie.peer_initial_tsn != init.initial_tsn || out.cookie.peer_in_streams != init.in_streams
+            || out.cookie.local_out_streams != init.in_streams || out.cookie.local_in_streams != init.out_streams) {
         std::abort();
     }
     cookie[cookie.size() - 1 - init.a_rwnd % cookie.size()] ^= 1;

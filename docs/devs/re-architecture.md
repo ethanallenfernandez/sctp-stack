@@ -73,7 +73,8 @@ Goals:
 - Behaviour on the wire is identical before and after, shown by the archived
   test suite passing against the new stack. Each old test comes back as soon
   as the code it needs exists (see [Build plan](#build-plan)). The accepted
-  deviations are listed in [Decisions](#decisions).
+  deviations, and the places where the archive broke RFC 9260 and is fixed,
+  are listed in [Decisions](#decisions).
 
 Non-goals:
 
@@ -1098,6 +1099,8 @@ does not fail the run.
    `Cookie_Auth` with `generate` and `verify` taking `now`, a
    `steady_clock::time_point` that step 6's `Time` aliases. `verify` returns a
    `Cookie_Check` (result, cookie, staleness) instead of filling arguments.
+   `generate` takes the stream counts the INIT ACK advertises, so the cookie
+   cannot disagree with it.
    - Brings back `tests/unit/hmac.cpp`, `tests/unit/random.cpp` and
      `fuzz/fuzz_state_cookie.cpp`.
 4. **Typed contents** (`include/sctp/protocol/sctp.hpp`, `src/wire/`): the
@@ -1118,6 +1121,9 @@ does not fail the run.
 6. **Responder** (`src/responder/`): `Time`, `Inbound_Datagram`,
    `Opened_Cookie`, `Valid_Init`, `Init_Tags`, then `Responder`:
    `configure`, `check_init`, `init_ack`, `answer_init`, `open_cookie`.
+   - `check_init` silently discards an INIT whose Initiate Tag is 0 (§3.3.2).
+     The archive answered it with an ABORT: see
+     [Fixes to the archive](#decisions).
    - New unit tests: INIT validation, cookie round trip, staleness at a given
      `now`. `fuzz_state_cookie` is pointed at `open_cookie`.
 7. **Congestion and paths** (`src/association/`): `congestion.cpp`, and the
@@ -1291,3 +1297,14 @@ what a single peer sees:
   at `collect` (or at `retire` for a restart), so each association's stay in
   order, but notifications from different associations in the same pass can
   arrive in a different order from today.
+
+**Fixes to the archive**, where it broke RFC 9260. Each changes what a peer
+sees. The requirement leaves `baseline` once it passes, and an archived test
+that checked the old behaviour changes with the fix:
+
+- **INIT with Initiate Tag 0.** The archive answered with an ABORT carrying
+  Invalid Mandatory Parameter (`archive/src/socket/handlers.cpp`, `handle_init`).
+  §3.3.2: "the receiver MUST silently discard the packet." An INIT with 0
+  inbound or outbound streams still gets an ABORT, as §3.3.2 says it SHOULD.
+  Requirement `9260-3.3.2-7` already checks the RFC behaviour and is in
+  `baseline`.
