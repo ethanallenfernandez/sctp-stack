@@ -413,15 +413,10 @@ lookup, because the association it names is found from the cookie's addresses,
 not the packet's source. What the demux learned travels with the packet:
 
 ```cpp
-struct Opened_Cookie {
-    State_Cookie cookie;
-    std::optional<uint32_t> staleness_us;   // set for a stale cookie
-};
-
 struct Inbound_Datagram {
     sockaddr_in src;
     in_addr local;
-    std::optional<Opened_Cookie> cookie;    // a lead COOKIE ECHO whose cookie verified
+    std::optional<State_Cookie> cookie;     // a lead COOKIE ECHO whose cookie verified
     std::vector<error_cause> unrecognized;
 };
 ```
@@ -430,9 +425,9 @@ struct Inbound_Datagram {
 void SCTP_Socket::route(const SCTP_Packet& pkt, Inbound_Datagram& in, Time now) {
     Association_Key key = lookup(pkt, in);   // by source address, then by the addresses an INIT lists
     if (leads_with(pkt, COOKIE_ECHO)) {
-        in.cookie = responder.open_cookie(pkt, in, now);
+        in.cookie = responder.open_cookie(pkt, in);
         if (!in.cookie) return;
-        key = association_at(cookie_key(in.cookie->cookie));
+        key = association_at(cookie_key(*in.cookie));
     }
     Association* a = live(key);
     if (leads_with(pkt, INIT)) {
@@ -441,8 +436,8 @@ void SCTP_Socket::route(const SCTP_Packet& pkt, Inbound_Datagram& in, Time now) 
         return;
     }
     if (in.cookie && !a) {
-        if (in.cookie->staleness_us) return orphans.push_back(stale_cookie_error(pkt, in));
-        std::tie(key, a) = open(std::nullopt, in.cookie->cookie, Assoc_Change_State::COMM_UP, now);
+        if (Cookie_Auth::staleness(*in.cookie, now)) return orphans.push_back(stale_cookie_error(pkt, in));
+        std::tie(key, a) = open(std::nullopt, *in.cookie, Assoc_Change_State::COMM_UP, now);
     }
     if (!a || !a->receive(pkt, in, now)) return answer_ootb(pkt, in);
     if (const auto& c = a->closing(); c && c->restart) {
@@ -512,7 +507,7 @@ public:
     std::variant<Valid_Init, Deliverable> check_init(const SCTP_Packet&, const Inbound_Datagram&);
     SCTP_Packet init_ack(const Valid_Init&, const Init_Tags&, Time now);
 
-    std::optional<Opened_Cookie> open_cookie(const SCTP_Packet&, const Inbound_Datagram&, Time now);
+    std::optional<State_Cookie> open_cookie(const SCTP_Packet&, const Inbound_Datagram&);
     const std::vector<in_addr>& advertised() const;
 
 private:
@@ -1049,7 +1044,7 @@ and should not be written again.
 | `internal.hpp` `cookie_source`, `cookie_key` | `responder/` |
 | `internal.hpp` `generate_nonzero_tag` | `crypto/`, used by the responder and the association |
 | `internal.hpp` heartbeat info codec, cause builders | `wire/` (see [The wire boundary](#the-wire-boundary)) |
-| `Cookie_Auth::clock` | deleted; `generate` and `verify` take `now` |
+| `Cookie_Auth::clock` | deleted; `generate` and `staleness` take `now` |
 | `src/queues/send_queue.*`, `include/sctp/queues/send_queue.hpp` | deleted |
 | `src/queues/receive_queue.*` | adds `take_read_keys()` |
 | `src/queues/expiration_queue.*` | deleted |
@@ -1096,9 +1091,11 @@ does not fail the run.
    - Brings back `tests/unit/wire.cpp` and `fuzz/fuzz_packet.cpp`.
    - New: `tests/unit/state_cookie.cpp`.
 3. **Crypto** (`src/crypto/`): HMAC, random numbers and nonzero tags,
-   `Cookie_Auth` with `generate` and `verify` taking `now`, a
-   `steady_clock::time_point` that step 6's `Time` aliases. `verify` returns a
-   `Cookie_Check` (result, cookie, staleness) instead of filling arguments.
+   `Cookie_Auth` with `generate` and the static `staleness` taking `now`, a
+   `steady_clock::time_point` that step 6's `Time` aliases. `verify` returns an
+   `std::optional<State_Cookie>`, empty when the cookie is not ours or does not
+   match its packet, instead of filling arguments. `staleness` gives how
+   far past its lifespan a verified cookie is (§5.1.5 step 3).
    `generate` takes the stream counts the INIT ACK advertises, so the cookie
    cannot disagree with it.
    - Brings back `tests/unit/hmac.cpp`, `tests/unit/random.cpp` and
@@ -1119,7 +1116,7 @@ does not fail the run.
 ### Phase 2: association setup, end to end
 
 6. **Responder** (`src/responder/`): `Time`, `Inbound_Datagram`,
-   `Opened_Cookie`, `Valid_Init`, `Init_Tags`, then `Responder`:
+   `Valid_Init`, `Init_Tags`, then `Responder`:
    `configure`, `check_init`, `init_ack`, `answer_init`, `open_cookie`.
    - `check_init` silently discards an INIT whose Initiate Tag is 0 (§3.3.2).
      The archive answered it with an ABORT: see

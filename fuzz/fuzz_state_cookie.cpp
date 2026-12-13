@@ -15,6 +15,10 @@ namespace {
 Cookie_Auth authorizer;
 const std::chrono::steady_clock::time_point NOW{std::chrono::hours{1}};
 
+bool valid(const std::optional<State_Cookie>& opened) {
+    return opened && !Cookie_Auth::staleness(*opened, NOW);
+}
+
 uint32_t read32(const uint8_t* p) {
     return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
 }
@@ -31,7 +35,7 @@ void echoed(const uint8_t* data, size_t size) {
         src.sin_addr.s_addr = htonl(read32(data + 20));
         src.sin_port = htons(static_cast<uint16_t>(data[24] << 8 | data[25]));
     }
-    if (authorizer.verify(cookie, header, src, NOW).result == Cookie_Result::VALID) {
+    if (valid(authorizer.verify(cookie, header, src))) {
         std::abort();
     }
     std::optional<State_Cookie> out = deserialize_state_cookie(cookie);
@@ -80,15 +84,15 @@ void generated(const uint8_t* data, size_t size) {
     if (!addresses.empty()) {
         from.sin_addr.s_addr = htonl(addresses[init.a_rwnd % addresses.size()]);
     }
-    Cookie_Check out = authorizer.verify(cookie, header, from, NOW);
-    if (out.result != Cookie_Result::VALID
-            || out.cookie.peer_addresses != addresses || out.cookie.peer_ver_tag != init.initiate_tag
-            || out.cookie.peer_initial_tsn != init.initial_tsn || out.cookie.peer_in_streams != init.in_streams
-            || out.cookie.local_out_streams != init.in_streams || out.cookie.local_in_streams != init.out_streams) {
+    std::optional<State_Cookie> out = authorizer.verify(cookie, header, from);
+    if (!valid(out)
+            || out->peer_addresses != addresses || out->peer_ver_tag != init.initiate_tag
+            || out->peer_initial_tsn != init.initial_tsn || out->peer_in_streams != init.in_streams
+            || out->local_out_streams != init.in_streams || out->local_in_streams != init.out_streams) {
         std::abort();
     }
     cookie[cookie.size() - 1 - init.a_rwnd % cookie.size()] ^= 1;
-    if (authorizer.verify(cookie, header, from, NOW).result == Cookie_Result::VALID) {
+    if (valid(authorizer.verify(cookie, header, from))) {
         std::abort();
     }
 }

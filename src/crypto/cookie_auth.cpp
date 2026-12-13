@@ -99,34 +99,33 @@ std::vector<uint8_t> Cookie_Auth::generate(
     return out;
 }
 
-Cookie_Check Cookie_Auth::verify(
+std::optional<State_Cookie> Cookie_Auth::verify(
     const std::vector<uint8_t>& cookie,
     const SCTP_Common_Header& header,
-    const sockaddr_in& src,
-    std::chrono::steady_clock::time_point now
+    const sockaddr_in& src
 ) const {
     std::optional<State_Cookie> opened = deserialize_state_cookie(cookie);
-    if (!opened) { return {Cookie_Result::INVALID, {}, 0}; }
+    if (!opened) { return std::nullopt; }
     const uint8_t* secret = secret_for(opened->secret_generation);
-    if (!secret) { return {Cookie_Result::INVALID, {}, 0}; }
+    if (!secret) { return std::nullopt; }
 
     uint8_t expected[SHA256_DIGEST_SIZE];
     size_t body_size = cookie.size() - STATE_COOKIE_MAC_SIZE;
     hmac_sha256(secret, COOKIE_SECRET_SIZE, cookie.data(), body_size, expected);
-    if (!constant_time_equal(expected, cookie.data() + body_size, STATE_COOKIE_MAC_SIZE)) { return {Cookie_Result::INVALID, {}, 0}; }
+    if (!constant_time_equal(expected, cookie.data() + body_size, STATE_COOKIE_MAC_SIZE)) { return std::nullopt; }
 
     uint32_t from = ntohl(src.sin_addr.s_addr);
     bool listed = from == opened->peer_ipv4 || std::ranges::contains(opened->peer_addresses, from);
     if (opened->sctp_src_port != header.src_port || opened->sctp_dst_port != header.des_port || opened->local_ver_tag != header.verification_tag || !listed) {
-        return {Cookie_Result::INVALID, {}, 0};
+        return std::nullopt;
     }
+    return opened;
+}
 
+std::optional<uint32_t> Cookie_Auth::staleness(const State_Cookie& cookie, std::chrono::steady_clock::time_point now) {
     uint64_t now_us = to_us(now);
-    if (now_us < opened->created_us) { return {Cookie_Result::STALE, std::move(*opened), 0}; }
-    uint64_t age_us = now_us - opened->created_us;
-    if (age_us > opened->lifespan_us) {
-        uint64_t overshoot = std::min<uint64_t>(age_us - opened->lifespan_us, UINT32_MAX);
-        return {Cookie_Result::STALE, std::move(*opened), static_cast<uint32_t>(overshoot)};
-    }
-    return {Cookie_Result::VALID, std::move(*opened), 0};
+    if (now_us < cookie.created_us) { return 0; }
+    uint64_t age_us = now_us - cookie.created_us;
+    if (age_us <= cookie.lifespan_us) { return std::nullopt; }
+    return static_cast<uint32_t>(std::min<uint64_t>(age_us - cookie.lifespan_us, UINT32_MAX));
 }

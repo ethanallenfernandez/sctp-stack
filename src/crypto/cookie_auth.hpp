@@ -9,18 +9,6 @@
 #include <optional>
 #include <vector>
 
-enum class Cookie_Result {
-    VALID,
-    INVALID,
-    STALE,
-};
-
-struct Cookie_Check {
-    Cookie_Result result;
-    State_Cookie cookie;        // unset when INVALID
-    uint32_t staleness_us;      // set only when STALE
-};
-
 class Cookie_Auth {
 public:
     Cookie_Auth();
@@ -40,12 +28,13 @@ public:
         std::chrono::steady_clock::time_point now
     );
 
-    Cookie_Check verify(
+    std::optional<State_Cookie> verify(
         const std::vector<uint8_t>& cookie,
         const SCTP_Common_Header& header,
-        const sockaddr_in& src,
-        std::chrono::steady_clock::time_point now
+        const sockaddr_in& src
     ) const;
+
+    static std::optional<uint32_t> staleness(const State_Cookie& cookie, std::chrono::steady_clock::time_point now);
 
 private:
     void rotate_if_due(std::chrono::steady_clock::time_point now);
