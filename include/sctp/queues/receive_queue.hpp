@@ -6,9 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -32,11 +32,12 @@ class Receive_Queue {
         std::vector<Association_Key> take_read_keys();
 
     private:
-        using Messages = std::unordered_map<Association_Key, std::deque<Received_Message>>;
+        using Messages = std::map<Association_Key, std::deque<Received_Message>>;
 
         Received_Message take_locked(Messages::iterator it);
 
         Messages pending;
+        Association_Key next_association_to_read{0};
         std::unordered_set<Association_Key> read_keys;
         std::mutex mutex;
 };

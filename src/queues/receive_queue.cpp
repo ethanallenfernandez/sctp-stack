@@ -10,8 +10,11 @@ void Receive_Queue::push(Received_Message message) {
 std::optional<Received_Message> Receive_Queue::read_any() {
     std::lock_guard<std::mutex> lock(mutex);
     if (pending.empty()) return std::nullopt;
-    
-    return take_locked(pending.begin());
+
+    auto it = pending.lower_bound(next_association_to_read);
+    if (it == pending.end()) it = pending.begin();
+    next_association_to_read = it->first + 1;
+    return take_locked(it);
 }
 
 std::optional<Received_Message> Receive_Queue::read_from(Association_Key key) {

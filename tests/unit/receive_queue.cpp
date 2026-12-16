@@ -76,6 +76,20 @@ void test_read_any() {
     auto a = q.read_any();
     check(a && a->src == 7 && a->bytes.size() == 1, "names the association read");
     check(!q.read_any(), "empty afterwards");
+
+    q.push(message(1, {1}));
+    q.push(message(1, {2}));
+    q.push(message(1, {3}));
+    q.push(message(2, {4}));
+    q.push(message(3, {5}));
+    std::vector<Association_Key> srcs;
+    std::vector<uint8_t> bytes;
+    while (auto m = q.read_any()) {
+        srcs.push_back(m->src);
+        bytes.push_back(m->bytes[0]);
+    }
+    check(srcs == std::vector<Association_Key>{1, 2, 3, 1, 1}, "associations are taken in turn, so a busy one cannot starve the rest");
+    check(bytes == std::vector<uint8_t>{1, 4, 5, 2, 3}, "each association's messages still come out in order");
 }
 
 void test_buffered_bytes() {
