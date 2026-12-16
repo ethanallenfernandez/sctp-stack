@@ -381,13 +381,14 @@ namespace {
             case HEARTBEAT_ACK: {
                 const uint8_t* info = nullptr;
                 uint16_t length = 0;
-                walk_tlvs(data, len, [&](uint16_t type, const uint8_t* tlv, uint16_t tlv_length) {
-                    if (type == PARAM_HEARTBEAT_INFO) {
+                bool framed = walk_tlvs(data, len, [&](uint16_t type, const uint8_t* tlv, uint16_t tlv_length) {
+                    if (type == PARAM_HEARTBEAT_INFO && !info) {
                         info = tlv + 4;
                         length = tlv_length - 4;
                     }
-                    return !info;
+                    return true;
                 });
+                if (!framed) { throw std::runtime_error("HEARTBEAT parameter has a bad length"); }
                 if (!info) { throw std::runtime_error("HEARTBEAT chunk has no Heartbeat Info parameter"); }
                 if (header.type == HEARTBEAT) {
                     return peer_heartbeat_chunk_value{
@@ -400,13 +401,12 @@ namespace {
             case ABORT:
             case OP_ERROR: {
                 error_chunk_value error;
-                bool ok = walk_tlvs(data, len, [&](uint16_t code, const uint8_t* cause, uint16_t length) {
+                walk_tlvs(data, len, [&](uint16_t code, const uint8_t* cause, uint16_t length) {
                     if (std::optional<error_cause> decoded = deserialize_cause(code, cause + 4, length - 4)) {
                         error.causes.push_back(std::move(*decoded));
                     }
                     return true;
                 });
-                if (!ok) { throw std::runtime_error("error cause has a bad length"); }
                 return error;
             }
             case SHUTDOWN:

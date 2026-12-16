@@ -15,8 +15,9 @@
 // is dropped along with anything after it; the chunks before it are kept.
 // Contents the protocol answers do not throw: a bad INIT or INIT ACK parameter
 // is listed in init_parameters::errors, a cause of a known code that does not
-// decode is dropped, and so is a HEARTBEAT ACK that does not carry our
-// Heartbeat Info.
+// decode is dropped, a cause with a bad length ends its chunk's cause list, and
+// a HEARTBEAT ACK that does not carry our Heartbeat Info is dropped. A HEARTBEAT
+// or HEARTBEAT ACK whose parameters do not frame is malformed.
 SCTP_Packet deserialize_sctp_packet(const uint8_t* data, size_t len);
 
 // Throws std::length_error for a chunk or parameter too long to encode, and

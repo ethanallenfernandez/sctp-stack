@@ -380,6 +380,15 @@ static void test_abort_wire_layout() {
     check(w.size() == 16 && bytes_at(w, 12, {6, 0, 0x00, 0x04}), "ABORT with no causes is length 4");
     back = deserialize_sctp_packet(w.data(), w.size());
     check(std::get<error_chunk_value>(back.chunks[0].chunk_value).causes.empty(), "empty ABORT decodes");
+
+    std::vector<uint8_t> overrun{0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0x00, 0x14,
+                                 0x00, 0x0C, 0x00, 0x07, 'b', 'y', 'e', 0,
+                                 0x00, 0x0D, 0x00, 0x40, 1, 2, 3, 4};
+    back = deserialize_sctp_packet(overrun.data(), overrun.size());
+    const auto* kept = back.chunks.empty() ? nullptr : std::get_if<error_chunk_value>(&back.chunks[0].chunk_value);
+    check(kept && back.chunks[0].chunk_header.type == ABORT && kept->causes.size() == 1
+              && kept->causes[0].code == CAUSE_USER_INITIATED_ABORT,
+          "a cause with a bad length ends the list: the ABORT and the causes before it are kept");
 }
 
 static void test_heartbeat_wire_layout() {
@@ -420,6 +429,19 @@ static void test_heartbeat_wire_layout() {
     bool threw = false;
     try { deserialize_sctp_packet(bad.data(), bad.size()); } catch (const std::exception&) { threw = true; }
     check(threw, "HEARTBEAT without Heartbeat Info is rejected");
+
+    auto rejects = [](Chunk_Type type, std::vector<uint8_t> tlvs) {
+        std::vector<uint8_t> b{0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, type, 0, 0, static_cast<uint8_t>(4 + tlvs.size())};
+        b.append_range(tlvs);
+        try { deserialize_sctp_packet(b.data(), b.size()); return false; }
+        catch (const std::exception&) { return true; }
+    };
+    std::vector<uint8_t> trailing{0x00, 0x01, 0x00, 0x08, 1, 2, 3, 4, 0x80, 0x05, 0x00, 0x40};
+    check(rejects(HEARTBEAT, trailing), "HEARTBEAT: a parameter after the Heartbeat Info with a bad length is rejected");
+    std::vector<uint8_t> ack{0x00, 0x01, 0x00, 0x1A};
+    ack.append_range(encoded);
+    ack.insert(ack.end(), {0, 0, 0x80, 0x05, 0x00, 0x02});
+    check(rejects(HEARTBEAT_ACK, ack), "HEARTBEAT ACK: our info followed by a parameter with a bad length is rejected");
 }
 
 static void test_unknown_chunk_is_preserved() {
