@@ -124,7 +124,7 @@ std::optional<State_Cookie> Cookie_Auth::verify(
 
 std::optional<uint32_t> Cookie_Auth::staleness(const State_Cookie& cookie, std::chrono::steady_clock::time_point now) {
     uint64_t now_us = to_us(now);
-    if (now_us < cookie.created_us) { return 0; }
+    if (now_us < cookie.created_us) { return std::nullopt; }
     uint64_t age_us = now_us - cookie.created_us;
     if (age_us <= cookie.lifespan_us) { return std::nullopt; }
     return static_cast<uint32_t>(std::min<uint64_t>(age_us - cookie.lifespan_us, UINT32_MAX));

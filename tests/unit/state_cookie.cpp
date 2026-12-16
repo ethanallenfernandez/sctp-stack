@@ -1,5 +1,6 @@
 // The State Cookie's own encoding (its contents are ours to define, RFC 9260 5.1.3).
 
+#include "crypto/cookie_auth.hpp"
 #include "wire/serialize.hpp"
 
 #include <cstdio>
@@ -74,10 +75,24 @@ namespace {
         check(!deserialize_state_cookie(versioned), "an unknown version");
     }
 
+    void test_staleness() {
+        std::printf("State Cookie staleness (RFC 9260 5.1.5 step 3):\n");
+        State_Cookie cookie = sample();
+        cookie.created_us = 1'000'000'000;
+        auto at = [&](int64_t offset_us) {
+            return std::chrono::steady_clock::time_point{std::chrono::microseconds{static_cast<int64_t>(cookie.created_us) + offset_us}};
+        };
+        check(!Cookie_Auth::staleness(cookie, at(0)), "not stale when created");
+        check(!Cookie_Auth::staleness(cookie, at(cookie.lifespan_us)), "not stale at the end of its lifespan");
+        check(Cookie_Auth::staleness(cookie, at(cookie.lifespan_us + 1500)) == 1500u, "past its lifespan: stale by the microseconds over");
+        check(!Cookie_Auth::staleness(cookie, at(-1)), "created after now: not stale");
+    }
+
 }
 
 int main() {
     test_round_trip();
     test_rejected();
+    test_staleness();
     return report();
 }
