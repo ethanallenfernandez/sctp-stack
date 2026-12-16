@@ -97,14 +97,14 @@ enum Error_Cause_Code : uint16_t {
 
 struct SCTP_Common_Header {
     uint16_t src_port;
-    uint16_t des_port;
+    uint16_t dst_port;
     uint32_t verification_tag;
     uint32_t checksum;
 };
 
 struct SCTP_Chunk_Header {
     Chunk_Type type;
-    uint8_t flag;
+    uint8_t flags;
     uint16_t length;
 };
 
@@ -142,7 +142,7 @@ struct data_chunk_value {
     uint32_t tsn;
     uint16_t stream_identifier;
     uint16_t stream_seq_num;
-    uint32_t payload_protocal;
+    uint32_t payload_protocol;
     std::vector<uint8_t> user_data;
 };
 

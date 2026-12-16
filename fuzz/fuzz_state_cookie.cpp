@@ -29,7 +29,7 @@ void echoed(const uint8_t* data, size_t size) {
     sockaddr_in src{};
     if (size >= STATE_COOKIE_SIZE) {
         header.src_port = static_cast<uint16_t>(data[16] << 8 | data[17]);
-        header.des_port = static_cast<uint16_t>(data[18] << 8 | data[19]);
+        header.dst_port = static_cast<uint16_t>(data[18] << 8 | data[19]);
         header.verification_tag = read32(data + 28);
         src.sin_family = AF_INET;
         src.sin_addr.s_addr = htonl(read32(data + 20));
@@ -56,7 +56,7 @@ void generated(const uint8_t* data, size_t size) {
     }
     SCTP_Common_Header header{};
     header.src_port = static_cast<uint16_t>(data[0] << 8 | data[1]);
-    header.des_port = static_cast<uint16_t>(data[2] << 8 | data[3]);
+    header.dst_port = static_cast<uint16_t>(data[2] << 8 | data[3]);
     sockaddr_in src{};
     src.sin_family = AF_INET;
     src.sin_addr.s_addr = htonl(read32(data + 4));

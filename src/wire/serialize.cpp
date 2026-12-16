@@ -448,7 +448,7 @@ namespace {
                 append_be32(out, data.tsn);
                 append_be16(out, data.stream_identifier);
                 append_be16(out, data.stream_seq_num);
-                append_be32(out, data.payload_protocal);
+                append_be32(out, data.payload_protocol);
                 out.append_range(data.user_data);
                 break;
             }
@@ -493,7 +493,7 @@ namespace {
         size_t length = out.size() - start;
         if (length > UINT16_MAX) { throw std::length_error("chunk too long"); }
         out[start] = chunk.chunk_header.type;
-        out[start + 1] = chunk.chunk_header.flag;
+        out[start + 1] = chunk.chunk_header.flags;
         out[start + 2] = static_cast<uint8_t>(length >> 8);
         out[start + 3] = static_cast<uint8_t>(length);
         out.resize(start + padded(length), 0);
@@ -539,7 +539,7 @@ SCTP_Packet deserialize_sctp_packet(const uint8_t* data, size_t len) {
 std::vector<uint8_t> serialize_sctp_packet(const SCTP_Packet& pkt) {
     std::vector<uint8_t> out;
     append_be16(out, pkt.header.src_port);
-    append_be16(out, pkt.header.des_port);
+    append_be16(out, pkt.header.dst_port);
     append_be32(out, pkt.header.verification_tag);
     append_be32(out, 0);
     for (const SCTP_Chunk& chunk : pkt.chunks) {

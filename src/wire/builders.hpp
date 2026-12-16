@@ -12,16 +12,16 @@ constexpr uint16_t LOCAL_MAX_IN_STREAMS = 65535;
 
 SCTP_Packet build_packet(
     uint16_t src_port, 
-    uint16_t des_port, 
+    uint16_t dst_port, 
     uint32_t tag, 
     Chunk_Type type, 
     Chunk_Value_Type value, 
-    uint8_t flag = 0
+    uint8_t flags = 0
 );
 
 SCTP_Packet build_init(
     uint16_t src_port, 
-    uint16_t des_port, 
+    uint16_t dst_port, 
     uint32_t initiate_tag, 
     uint32_t initial_tsn,
     uint32_t a_rwnd,
@@ -33,7 +33,7 @@ SCTP_Packet build_init(
 
 SCTP_Packet build_init_ack(
     uint16_t src_port, 
-    uint16_t des_port, 
+    uint16_t dst_port, 
     uint32_t peer_tag, 
     uint32_t initiate_tag, 
     uint32_t initial_tsn,
@@ -47,7 +47,7 @@ SCTP_Packet build_init_ack(
 
 SCTP_Packet build_data(
     uint16_t src_port, 
-    uint16_t des_port, 
+    uint16_t dst_port, 
     uint32_t peer_tag, 
     std::vector<SCTP_Chunk> chunks
 );
@@ -55,7 +55,7 @@ SCTP_Packet build_data(
 // A HEARTBEAT padded with a PAD chunk so the UDP datagram is exactly plpmtu bytes, which must be a multiple of 4.
 SCTP_Packet build_plpmtu_probe(
     uint16_t src_port,
-    uint16_t des_port,
+    uint16_t dst_port,
     uint32_t peer_tag,
     heartbeat_chunk_value info,
     uint32_t plpmtu

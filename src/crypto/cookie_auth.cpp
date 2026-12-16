@@ -76,7 +76,7 @@ std::vector<uint8_t> Cookie_Auth::generate(
         .created_us = to_us(now),
         .lifespan_us = static_cast<uint32_t>(lifespan.count()),
         .sctp_src_port = header.src_port,
-        .sctp_dst_port = header.des_port,
+        .sctp_dst_port = header.dst_port,
         .peer_ipv4 = ntohl(src.sin_addr.s_addr),
         .peer_udp_port = ntohs(src.sin_port),
         .local_ver_tag = local_tag,
@@ -116,7 +116,7 @@ std::optional<State_Cookie> Cookie_Auth::verify(
 
     uint32_t from = ntohl(src.sin_addr.s_addr);
     bool listed = from == opened->peer_ipv4 || std::ranges::contains(opened->peer_addresses, from);
-    if (opened->sctp_src_port != header.src_port || opened->sctp_dst_port != header.des_port || opened->local_ver_tag != header.verification_tag || !listed) {
+    if (opened->sctp_src_port != header.src_port || opened->sctp_dst_port != header.dst_port || opened->local_ver_tag != header.verification_tag || !listed) {
         return std::nullopt;
     }
     return opened;

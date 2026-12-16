@@ -55,11 +55,11 @@ static void test_common_header_is_big_endian() {
 
     SCTP_Packet pkt;
     pkt.header.src_port = 0x1234;
-    pkt.header.des_port = 0x5678;
+    pkt.header.dst_port = 0x5678;
     pkt.header.verification_tag = 0xDEADBEEF;
     pkt.header.checksum = 0;
     pkt.chunks.push_back(SCTP_Chunk{
-        .chunk_header = { .type = COOKIE_ACK, .flag = 0, .length = 0 },
+        .chunk_header = { .type = COOKIE_ACK, .flags = 0, .length = 0 },
         .chunk_value = empty_chunk_value{}
     });
 
@@ -68,7 +68,7 @@ static void test_common_header_is_big_endian() {
     check(w.size() == SCTP_COMMON_HEADER_SIZE + 4, "packet is header + 4-byte COOKIE_ACK");
 
     check(w[0] == 0x12 && w[1] == 0x34, "src_port big-endian on wire");
-    check(w[2] == 0x56 && w[3] == 0x78, "des_port big-endian on wire");
+    check(w[2] == 0x56 && w[3] == 0x78, "dst_port big-endian on wire");
     check(w[4] == 0xDE && w[5] == 0xAD && w[6] == 0xBE && w[7] == 0xEF,
           "verification_tag big-endian on wire");
 
@@ -83,10 +83,10 @@ static void test_checksum_field_is_little_endian() {
 
     SCTP_Packet pkt;
     pkt.header.src_port = 1;
-    pkt.header.des_port = 2;
+    pkt.header.dst_port = 2;
     pkt.header.verification_tag = 3;
     pkt.chunks.push_back(SCTP_Chunk{
-        .chunk_header = { .type = COOKIE_ACK, .flag = 0, .length = 0 },
+        .chunk_header = { .type = COOKIE_ACK, .flags = 0, .length = 0 },
         .chunk_value = empty_chunk_value{}
     });
 
@@ -121,11 +121,11 @@ static void test_roundtrip() {
 
     SCTP_Packet pkt;
     pkt.header.src_port = 9899;
-    pkt.header.des_port = 5000;
+    pkt.header.dst_port = 5000;
     pkt.header.verification_tag = 0xA1B2C3D4;
 
     pkt.chunks.push_back(SCTP_Chunk{
-        .chunk_header = { .type = INIT, .flag = 0, .length = 0 },
+        .chunk_header = { .type = INIT, .flags = 0, .length = 0 },
         .chunk_value = init_chunk_value{
             .initiate_tag = 0x11223344,
             .a_rwnd = 65535,
@@ -140,7 +140,7 @@ static void test_roundtrip() {
     SCTP_Packet back = deserialize_sctp_packet(w.data(), w.size());
 
     check(back.header.src_port == 9899, "src_port survives round-trip");
-    check(back.header.des_port == 5000, "des_port survives round-trip");
+    check(back.header.dst_port == 5000, "dst_port survives round-trip");
     check_eq_u32(back.header.verification_tag, 0xA1B2C3D4, "verification_tag round-trip");
 
     check(back.chunks.size() == 1, "one chunk decoded");
@@ -153,13 +153,13 @@ static void test_roundtrip() {
 
     // DATA chunk with a body that needs padding (19 bytes -> pad to 20).
     SCTP_Packet d;
-    d.header.src_port = 1; d.header.des_port = 2; d.header.verification_tag = 5;
+    d.header.src_port = 1; d.header.dst_port = 2; d.header.verification_tag = 5;
     std::string msg = "Hello from socket1!";   // 19 bytes
     d.chunks.push_back(SCTP_Chunk{
-        .chunk_header = { .type = DATA, .flag = 0, .length = 0 },
+        .chunk_header = { .type = DATA, .flags = 0, .length = 0 },
         .chunk_value = data_chunk_value{
             .tsn = 0xCAFEBABE, .stream_identifier = 3, .stream_seq_num = 4,
-            .payload_protocal = 0,
+            .payload_protocol = 0,
             .user_data = std::vector<uint8_t>(msg.begin(), msg.end())
         }
     });
@@ -184,10 +184,10 @@ static void test_sack_wire_layout() {
 
     SCTP_Packet packet;
     packet.header.src_port = 1;
-    packet.header.des_port = 2;
+    packet.header.dst_port = 2;
     packet.header.verification_tag = 3;
     packet.chunks.push_back(SCTP_Chunk{
-        .chunk_header = { .type = SACK, .flag = 0, .length = 0 },
+        .chunk_header = { .type = SACK, .flags = 0, .length = 0 },
         .chunk_value = sack_chunk_value{
             .cumulative_tsn_ack = 0x11223344,
             .a_rwnd = 0x55667788,
@@ -347,7 +347,7 @@ static void test_shutdown_family_wire_layout() {
           "SHUTDOWN COMPLETE: type 14, T bit in flags bit 0, length 4");
     back = deserialize_sctp_packet(w.data(), w.size());
     check(back.chunks[0].chunk_header.type == SHUTDOWN_COMPLETE
-              && back.chunks[0].chunk_header.flag == CHUNK_FLAG_T_BIT
+              && back.chunks[0].chunk_header.flags == CHUNK_FLAG_T_BIT
               && std::holds_alternative<empty_chunk_value>(back.chunks[0].chunk_value),
           "SHUTDOWN COMPLETE decodes with T bit");
 
@@ -458,7 +458,7 @@ static void test_unknown_chunk_is_preserved() {
     check(!threw && back.chunks.size() == 2, "unknown chunk does not abort parsing");
     if (back.chunks.size() == 2) {
         const auto& unknown = back.chunks[0];
-        check(unknown.chunk_header.type == 0xC5 && unknown.chunk_header.flag == 0x3C
+        check(unknown.chunk_header.type == 0xC5 && unknown.chunk_header.flags == 0x3C
                   && unknown.chunk_header.length == 7,
               "unknown chunk header preserved");
         check(std::get<unknown_chunk_value>(unknown.chunk_value).body == std::vector<uint8_t>{0xAA, 0xBB, 0xCC},
@@ -671,7 +671,7 @@ static void test_data_flags() {
         0x00, 0x0E, 0x00, 0x11, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 'x', 0, 0, 0,
     };
     SCTP_Packet back = deserialize_sctp_packet(in.data(), in.size());
-    check(back.chunks[0].chunk_header.flag == (DATA_FLAG_I | DATA_FLAG_U | DATA_FLAG_B),
+    check(back.chunks[0].chunk_header.flags == (DATA_FLAG_I | DATA_FLAG_U | DATA_FLAG_B),
           "received flags are kept in the chunk header, I bit included");
     w = serialize_sctp_packet(back);
     check(w[13] == 0x0E, "the I bit survives a round trip");

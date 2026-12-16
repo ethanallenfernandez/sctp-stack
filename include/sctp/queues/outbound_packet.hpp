@@ -6,7 +6,7 @@
 
 
 struct Outbound_Packet {
-    Association_Key location{};
+    Association_Key key{};
     sockaddr_in destination;
     SCTP_Packet packet;
     bool ip_fragment{false};
