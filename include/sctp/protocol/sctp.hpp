@@ -42,7 +42,7 @@ namespace plpmtud_parameters {
     inline constexpr std::chrono::milliseconds PMTU_RAISE_TIMER = std::chrono::seconds{600};
 }
 
-constexpr int RWND = 65535;
+constexpr uint32_t RWND = 65535;
 
 enum Chunk_Type : uint8_t {
     DATA = 0,
