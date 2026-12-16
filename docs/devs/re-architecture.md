@@ -298,9 +298,9 @@ them holds protocol state.
 | Side | Calls | Path |
 |---|---|---|
 | Send | `sctp_send_data` | Lock, `live(key)->submit(...)`, unlock, wake |
-| Receive | `sctp_recv_data`, `sctp_recv_data_from` | Take one message, or one partial-delivery piece, from `Receive_Queue`. The queue records the key as read, and the read wakes the loop |
-| Notification | `sctp_recv_notification` | Dequeue `Notification_Queue` |
-| Control | `sctp_associate` | Lock, allocate the key, construct an `Association` in COOKIE_WAIT, register its address, wake |
+| Receive | `std::optional<Received_Message> sctp_recv_data()`, `std::optional<Received_Message> sctp_recv_data_from(Association_Key)` | Take one message, or one partial-delivery piece, from `Receive_Queue`, whole and by value; empty when there is none. The queue records the key as read, and the read wakes the loop |
+| Notification | `std::optional<Notification> sctp_recv_notification()` | Dequeue `Notification_Queue` |
+| Control | `sctp_associate` | Takes the outbound stream count (§11.1.2 ASSOCIATE). Lock, allocate the key, construct an `Association` in COOKIE_WAIT, register its address, wake |
 | Control | `sctp_shutdown`, `sctp_abort`, `sctp_change_heartbeat`, `sctp_request_heartbeat`, `sctp_set_primary` | Lock, the method on `live(key)`, wake |
 | Lifecycle | `sctp_bind(x)`, `sctp_run`, `sctp_close` | `sctp_run` also configures the responder. `sctp_close` waits up to `CLOSE_DRAIN_TIMEOUT` for orphans to go out |
 
@@ -532,6 +532,7 @@ refused before any state-dependent reply.
 struct Initiate {                   // sctp_associate
     sockaddr_in peer;
     uint16_t peer_sctp_port, local_port;
+    uint16_t out_streams;           // the OS the INIT asks for (§11.1.2 ASSOCIATE)
     std::vector<in_addr> advertised;
 };
 
@@ -664,7 +665,7 @@ simply never leaves.
 | COOKIE ECHO, no TCB, valid | `route`, then the new association | `open` (COMMUNICATION_UP), then case D: COOKIE ACK |
 | COOKIE ECHO, stale, tags not both matching | COOKIE ECHO handler | Stale Cookie ERROR |
 | §5.2.4 A | COOKIE ECHO handler | in SHUTDOWN_ACK_SENT: SHUTDOWN ACK + Cookie Received While Shutting Down. Otherwise `close(Close{.restart = cookie})`; `route` retires, opens (RESTART), and hands the packet over again: case D, COOKIE ACK |
-| §5.2.4 B | COOKIE ECHO handler | new peer tag, initial TSN, a_rwnd and addresses; `Receiver` reset, discarding any message it was reassembling; if forming, the `established` fact; otherwise confirmation probes armed. COOKIE ACK |
+| §5.2.4 B | COOKIE ECHO handler | new peer tag, initial TSN, a_rwnd and addresses; `Receiver` reset, discarding any message it was reassembling (PARTIAL_DELIVERY_ABORTED if one was in partial delivery); if forming, the `established` fact; otherwise confirmation probes armed. COOKIE ACK |
 | §5.2.4 C | COOKIE ECHO handler | dropped |
 | §5.2.4 D | COOKIE ECHO handler | if forming, the `established` fact. COOKIE ACK |
 | COOKIE ACK in COOKIE_ECHOED | COOKIE ACK handler | the `established` fact |
@@ -728,7 +729,12 @@ void Association::advance(Time now) {
 ```
 
 `on_established` stops T1, emits the notification and starts heartbeats. The
-`State_Cookie` constructor calls it too.
+`State_Cookie` constructor calls it too. Its COMMUNICATION_UP or RESTART
+carries the peer's addresses and the negotiated outbound and inbound stream
+counts (§11.2.4), so the ULP knows which streams `submit` accepts. For this,
+`Notification`'s `address` becomes `std::vector<sockaddr_in> addresses` (one
+entry for NETWORK_STATUS_* and PATH_CONFIRMED), and it gains `out_streams` and
+`in_streams`.
 
 Actions are attached to **edges**, not to states, because two edges into
 SHUTDOWN_ACK_SENT behave differently today. From SHUTDOWN_RECEIVED, the SHUTDOWN
@@ -757,13 +763,15 @@ today.
 ```cpp
 struct Close {
     std::optional<Notification_Event> notify;   // none for a user abort or a restart
+    std::vector<error_cause> causes;            // a received ABORT's causes, passed up with notify (§9.1)
     std::optional<Outbound_Packet> farewell;    // ABORT or SHUTDOWN COMPLETE, sent after the association is gone
     std::optional<State_Cookie> restart;        // §5.2.4 A: route opens the replacement
 };
 
 void Association::close(Close c) {
     if (close_) return;
-    if (c.notify) notify(*c.notify);
+    if (receiver_.drop_partial()) notify(PARTIAL_DELIVERY_ABORTED);   // an open partial delivery will not complete
+    if (c.notify) notify(*c.notify, std::move(c.causes));
     close_ = std::move(c);
 }
 ```
@@ -775,7 +783,7 @@ calls it explicitly at the point where the RFC ends the association:
 |---|---|
 | Association.Max.Retrans exceeded (T3, T2 or heartbeat): `Paths::count_error` returns true | COMMUNICATION_LOST, no farewell |
 | Max.Init.Retransmits, `MAX_STALE_COOKIE_RETRIES`, or a refused INIT ACK | COMMUNICATION_LOST, ABORT farewell for a refused INIT ACK |
-| ABORT received | COMMUNICATION_LOST, no farewell |
+| ABORT received | COMMUNICATION_LOST carrying the ABORT's causes, including any Upper Layer Abort Reason (§9.1); no farewell |
 | Protocol violation found by a handler | COMMUNICATION_LOST, ABORT with the cause |
 | DATA with no user data | COMMUNICATION_LOST, ABORT with No User Data |
 | T5 expiry | COMMUNICATION_LOST, ABORT |
@@ -1120,8 +1128,12 @@ does not fail the run.
    - `check_init` silently discards an INIT whose Initiate Tag is 0 (§3.3.2).
      The archive answered it with an ABORT: see
      [Fixes to the archive](#decisions).
-   - New unit tests: INIT validation, cookie round trip, staleness at a given
-     `now`. `fuzz_state_cookie` is pointed at `open_cookie`.
+   - `init_ack` offers an OS no larger than the INIT's MIS (§3.3.3)
+     [9260-3.3.3-11]: the smaller of `LOCAL_OUT_STREAMS` and the INIT's MIS.
+     The archive always offered `LOCAL_OUT_STREAMS`. The same count goes to
+     `Cookie_Auth::generate`, so the cookie agrees with the INIT ACK.
+   - New unit tests: INIT validation, the OS capped at the INIT's MIS, cookie
+     round trip, staleness at a given `now`. `fuzz_state_cookie` is pointed at `open_cookie`.
 7. **Congestion and paths** (`src/association/`): `congestion.cpp`, and the
    core of `Paths`: the path vector, primary index, `find`, `set_primary`,
    RTO (§6.3.1), path status, `count_error`, destination selection,
@@ -1135,6 +1147,10 @@ does not fail the run.
 9. **Setup** (`setup.cpp`): every row of the
    [setup table](#association-setup) that does not need the endpoint, T1, and
    the INIT and COOKIE ECHO built by `poll_transmit`.
+   - The INIT asks for `Initiate::out_streams`. COMMUNICATION_UP and RESTART
+     carry the address list and negotiated stream counts, with the
+     `Notification` fields that needs (see `on_established` in
+     [State and closing](#state-and-closing)).
    - New: the sans-IO harness. It drives two associations and a responder per
      side in memory, with a fake clock and programmable loss, reordering and
      duplication. It covers every setup row except the restart replacement,
@@ -1144,6 +1160,8 @@ does not fail the run.
    `peer_addresses`), `inbound.cpp` (`route`, `answer_ootb`, ICMP, UDP
    encapsulation), `outbound.cpp` (the send pass and orphans),
    `event_loop.cpp` and `api.cpp`. `submit` returns an error until step 13.
+   - `sctp_associate` takes the outbound stream count and passes it in
+     `Initiate`.
 11. **Test access.** One `SCTP_Socket_Test_Access` for the new internals, in
     `tests/test_access.hpp`, replacing the per-file copies. Rebuild
     `tests/rfc/rfc_harness.hpp` on it: packets go in through `route` with an
@@ -1160,8 +1178,8 @@ does not fail the run.
 
 12. **Receiver** (`receiver.cpp`): DATA (§6.2), SACK generation and delayed
     SACK, our rwnd, `on_read`, reassembly (§6.9) into whole messages, partial
-    delivery when out of buffer, inbound streams (§6.5, §6.6). Each SACK is built in its handler and put on
-    `control_`.
+    delivery when out of buffer and PARTIAL_DELIVERY_ABORTED, inbound streams
+    (§6.5, §6.6). Each SACK is built in its handler and put on `control_`.
     - Brings back `tests/integration/reorder.cpp`.
 13. **Sender** (`sender.cpp`): `submit`, SSNs, TSN assignment, tiers 3 and 4
     of `poll_transmit`, the packet in hand, `process_sack` and `after_ack`,
@@ -1288,12 +1306,19 @@ grep:
   fragments (§6.9) in its own buffer and normally hands over only whole
   messages. Only when it "runs out of buffer space while still waiting for
   more fragments" does it hand the front of the message over early, as §6.9
-  says it SHOULD. Each piece is its own `Received_Message` with the RECEIVE
-  partial flag of §11.1.7 set, carrying its stream and SSN, until the last,
-  which clears it. `Receive_Queue` never merges or drops pieces, so a whole
-  message from another stream can sit between two pieces. A partial delivery
-  cut short by a close or restart gets no final piece: the COMMUNICATION_LOST
-  or RESTART notification tells the ULP it will not complete.
+  says it SHOULD. Out of buffer means the window can no longer take a
+  full-size chunk: held bytes plus the PMDCS exceed the receive buffer. A zero
+  window would be too late, because a peer stops sending once rwnd falls
+  below a chunk and would stall until its zero window probe, one RTO later.
+  At most one message is in partial delivery at a time. Each piece is its own
+  `Received_Message` with the RECEIVE partial flag of §11.1.7 set, carrying
+  its stream and SSN, until the last, which clears it. `Receive_Queue` never
+  merges or drops pieces, so a whole message from another stream can sit
+  between two pieces. A partial delivery cut short, by a close, a restart or
+  a §5.2.4 B reset, gets no final piece: the association emits
+  PARTIAL_DELIVERY_ABORTED instead. Its pieces reach `Receive_Queue` before
+  the notification reaches `Notification_Queue`, because `flush` moves
+  messages first.
 
 **Accepted deviations**, both only in ordering across associations, never in
 what a single peer sees:

@@ -18,6 +18,7 @@ enum class Notification_Event {
     NETWORK_STATUS_ACTIVE,
     NETWORK_STATUS_INACTIVE,
     PATH_CONFIRMED,
+    PARTIAL_DELIVERY_ABORTED,
 };
 
 struct Notification {
