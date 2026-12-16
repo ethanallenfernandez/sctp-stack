@@ -1,11 +1,12 @@
 # Re-architecture spec
 
-Status: **proposed**. Branch: `re-architect`.
+Status: **in progress** on `re-architect`. Steps 1–5 of the [build plan](#build-plan) are done.
 
 This spec moves the protocol logic out of `SCTP_Socket` into a sans-IO core
 made of two parts: a stateless `Responder` that answers association setup
 before any state exists (§5.1), and an `Association` that is the TCB, from
-COOKIE_WAIT until it closes. The behaviour on the wire stays the same.
+COOKIE_WAIT until it closes. Behaviour on the wire follows RFC 9260: it stays
+as the archive's wherever that met the RFC, and is fixed wherever it did not.
 
 The stack is rewritten from scratch to this design, as a simplified, clean
 version of the previous implementation. That implementation is kept in
@@ -74,11 +75,13 @@ Goals:
   mutexes or clock reads.
 - Fewer, simpler types than the archive. A struct exists only when no
   existing type carries the same data.
-- Behaviour on the wire is identical before and after. The archived tests are
-  a catalogue of cases to cover: each is ported, rewritten freely against the
-  new code, as soon as the code it needs exists (see
-  [Build plan](#build-plan)). The accepted deviations, and the places where
-  the archive broke RFC 9260 and is fixed, are listed in
+- RFC 9260 first, the archive second. Where the archive met the RFC, its
+  behaviour on the wire is kept. Where it did not, the new code follows the
+  RFC: every requirement the archive failed is listed, with the step that
+  fixes it, in [RFC requirements the archive failed](#rfc-requirements-the-archive-failed).
+  The archived tests are a catalogue of cases to cover: each is ported,
+  rewritten freely against the new code, as soon as the code it needs exists
+  (see [Build plan](#build-plan)). The accepted deviations are listed in
   [Decisions](#decisions).
 
 Non-goals:
@@ -244,18 +247,16 @@ Cookie is the one exception: the peer echoes it, but it stays bytes until
 `Cookie_Auth` has checked the MAC, which covers the exact bytes. Our
 `heartbeat_chunk_value`, also echoed by the peer, has no MAC and is decoded.
 
-Step 4 of the build plan typed the structs all the way down:
+| Content | Representation |
+|---|---|
+| INIT and INIT ACK parameters | named fields for each parameter of §3.3.2 and §3.3.3. The parser applies the §3.2.1 stop, skip and report rules to types RFC 9260 does not define, skips a defined parameter that is in the wrong chunk, and keeps each parameter to report as the raw bytes that arrived, since they are sent back unchanged |
+| State Cookie | stays bytes: the one exception. Ours is authenticated over the exact bytes that arrived, so `Cookie_Auth` is its codec: `generate` serializes and signs; `verify` decodes, finds the secret by the cookie's generation, checks the MAC over the bytes as they arrived, then checks the cookie against the packet's ports and tag (§5.1.5 steps 1–2). The responder still sees only a `State_Cookie`. The peer's, in an INIT ACK received, is echoed unchanged |
+| HEARTBEAT info | in a HEARTBEAT received: the peer's, the whole chunk value kept as bytes and returned unchanged (§8.3). In a HEARTBEAT ACK received: ours, decoded |
+| Error causes | one `error_cause` struct whose fields are decoded by code (Stale Cookie, Invalid Stream Identifier, Unrecognized Parameters, Unresolvable Address, ...); an unknown cause kept as bytes |
+| Encoded sizes | answered by `wire/`, as `data_chunk_wire_size` already is: DATA bundling under the PMTU, PLPMTU probe padding, SACK fitting |
+| Malformed contents | recorded in the struct when the RFC answers them rather than dropping the packet, so the protocol code can reply (for example Missing Mandatory Parameter for an INIT ACK without a State Cookie, §3.3.10.2). Only a malformed packet throws |
 
-| Content | Now | Typed |
-|---|---|---|
-| INIT and INIT ACK parameters | raw TLVs in `optional_parameters`, read with `scan_parameters`, `find_parameter`, `find_ipv4_addresses`, written with `append_parameter` | named fields for each parameter of §3.3.2 and §3.3.3. The parser applies the §3.2.1 stop, skip and report rules to types RFC 9260 does not define, skips a defined parameter that is in the wrong chunk, and keeps each parameter to report as the raw bytes that arrived, since they are sent back unchanged |
-| State Cookie | bytes in the INIT ACK parameter and the COOKIE ECHO | stays bytes: the one exception. Ours is authenticated over the exact bytes that arrived, so `Cookie_Auth` is its codec: `generate` serializes and signs, `verify` checks the MAC and then decodes. The responder still sees only a `State_Cookie`. The peer's, in an INIT ACK received, is echoed unchanged |
-| HEARTBEAT info | bytes, decoded by a codec in the handlers | in a HEARTBEAT received: the peer's, the whole chunk value kept as bytes and returned unchanged (§8.3). In a HEARTBEAT ACK received: ours, decoded |
-| Error causes | `error_cause{code, info bytes}`, read and built in the handlers | one `error_cause` struct whose fields are decoded by code (Stale Cookie, Invalid Stream Identifier, Unrecognized Parameters, Unresolvable Address, ...); an unknown cause kept as bytes |
-| Encoded sizes | header constants summed in places | answered by `wire/`, as `data_chunk_wire_size` already is: DATA bundling under the PMTU, PLPMTU probe padding, SACK fitting |
-| Malformed contents | thrown, or skipped by the reader | recorded in the struct when the RFC answers them rather than dropping the packet, so the protocol code can reply (for example Missing Mandatory Parameter for an INIT ACK without a State Cookie, §3.3.10.2). Only a malformed packet throws |
-
-As built, in `include/sctp/protocol/sctp.hpp`:
+In `include/sctp/protocol/sctp.hpp`:
 
 - `init_chunk_value::parameters` is an `init_parameters`: one field per
   parameter of §3.3.2 and §3.3.3 (a vector for those that repeat, an optional
@@ -305,9 +306,11 @@ them holds protocol state.
 | Lifecycle | `sctp_bind(x)`, `sctp_run`, `sctp_close` | `sctp_run` also configures the responder. `sctp_close` waits up to `CLOSE_DRAIN_TIMEOUT` for orphans to go out |
 
 Every status that depends on the association's state is returned by the
-association itself, under the same lock hold as the action. An association in
-COOKIE_WAIT or COOKIE_ECHOED returns `NOT_ESTABLISHED` from `submit` and
-`request_heartbeat`, as today.
+association itself, under the same lock hold as the action. While forming,
+`submit` and `request_heartbeat` return `NOT_ESTABLISHED`: §6 sends DATA only
+from ESTABLISHED on, apart from the optional bundling with a COOKIE ECHO, which
+this stack does not do. Once a shutdown has started, `submit` returns
+`SHUTTING_DOWN` (§9.2).
 
 ---
 
@@ -347,8 +350,8 @@ Association* SCTP_Socket::live(Association_Key key) {
 
 Once `closing()` is set, an association is invisible to the endpoint until
 `retire` destroys it. The API gets `NO_ASSOCIATION`, and a later packet in the
-same batch is answered as OOTB, the same as today, where the association is
-destroyed straight away. A closing association's `next_deadline()` is
+same batch is out of the blue (§8.4): for the peer, the association no longer
+exists. A closing association's `next_deadline()` is
 `nullopt`, so Timeouts skips it too.
 
 ### Creating and destroying
@@ -404,13 +407,36 @@ calls `on_read(receives.buffered_bytes(key), now)` on `live(key)` for each key
 in `receives.take_read_keys()`. `Receiver` keeps the last count it was given
 plus the bytes it has delivered since. Reads after that count can only make it
 too high, so the advertised window is never too large. If the count has fallen,
-the association runs today's window-update check (`maybe_send_window_update`).
+`Receiver` sends a window-update SACK only when the window it would advertise
+has grown by at least a quarter of the receive buffer since the last one it
+advertised. That is the receiver silly window syndrome avoidance §6.2 requires
+(through RFC 1122 §4.2.3.3), and with one `on_read` per pass it never sends a
+burst of window updates (9260-6.2-10, 9260-6.2-12).
+
+After a restart the key stays the same, so the old association's unread
+messages stay in `Receive_Queue` and count against the new association's
+window until the ULP reads them. The window is only ever smaller than it could
+be, never larger, so this is left as is.
 
 ### Routing a datagram
 
-Inbound checks the checksum, parses, applies today's port and INIT checks from
-`validate_verification_tag`, and strips unknown chunks by their upper two type
-bits, collecting the causes to report. A lead COOKIE ECHO is opened before the
+Inbound checks the checksum (§6.8) and parses, then applies the rules that need
+no association, in this order:
+
+1. A packet with Verification Tag 0 is silently discarded unless it is a lone
+   INIT, and so is an INIT bundled with other chunks or carrying a nonzero tag
+   (§8.5.1, 9260-12.3-2). INIT ACK and SHUTDOWN COMPLETE must also go alone
+   (§6.10), but RFC 9260 gives the receiver no rule for one bundled with other
+   chunks, so it is processed like any other packet.
+2. A packet to a port other than ours belongs to no endpoint, and is out of the
+   blue (§8.4).
+3. Unknown chunks are stripped by the upper two bits of their type (§3.2):
+   `00` and `01` drop the chunk and everything after it, `10` and `11` drop
+   only the chunk, and `01` and `11` add an Unrecognized Chunk Type cause to
+   report. The chunks before a stopping chunk are still processed. The causes
+   are reported by the association, which can check the tag first.
+
+A lead COOKIE ECHO is opened before the
 lookup, because the association it names is found from the cookie's addresses,
 not the packet's source. What the demux learned travels with the packet:
 
@@ -455,16 +481,55 @@ void SCTP_Socket::route(const SCTP_Packet& pkt, Inbound_Datagram& in, Time now) 
 A new or restarted association is handed the **whole** packet, COOKIE ECHO
 included. Its tags match the cookie's, so its COOKIE ECHO handler takes case D
 (§5.2.4) and queues the COOKIE ACK. The rest of the packet is then processed
-like any other, with DATA bundled behind the COOKIE ECHO SACKed immediately, as
-today. There is no "rest of the packet" hand-off.
+like any other, with DATA bundled behind the COOKIE ECHO SACKed immediately
+(§5.1.5 step 7). There is no "rest of the packet" hand-off.
 
 `receive` returns false only when §8.4 treats the packet as out of the blue for
 that association, for example a SHUTDOWN ACK in COOKIE_WAIT. `route` registers
 any addresses the association learned (from an INIT ACK or §5.2.4 B) straight
 away, so the next datagram in the batch finds it.
 
-ICMP PTB: find the association from the quoted packet, then
-`live(key)->on_packet_too_big(destination, size, quoted_tag, now)`.
+### Out of the blue
+
+`answer_ootb` applies §8.4 in order, and the first rule that matches decides:
+
+1. To or from a non-unicast address: discarded (9260-8.4-1).
+2. Contains an ABORT: discarded.
+3. An INIT, which reaches here only when it is to another port: an ABORT under
+   the INIT's Initiate Tag with the T bit clear (9260-8.4-4). An INIT to our
+   port goes to the responder (§5.1).
+4. A lead COOKIE ECHO never reaches here: `route` gives it to the responder (§5.1).
+5. Contains a SHUTDOWN ACK: a SHUTDOWN COMPLETE under the packet's tag with
+   the T bit set.
+6. Contains a SHUTDOWN COMPLETE: discarded.
+7. Contains an ERROR with a Stale Cookie cause, or a COOKIE ACK: discarded.
+8. Anything else: an ABORT under the packet's tag with the T bit set.
+
+The answer goes on `orphans`. Nothing else is done with the packet (9260-8.4-12).
+
+### ICMP
+
+ICMP is handled by §10, with RFC 6951 §5.5 for the UDP encapsulation. Inbound
+finds the association from the quoted packet (ICMP5), and ignores the message
+when there is none. What the quote says travels with it:
+
+```cpp
+struct Quoted {                         // the start of the packet an ICMP message quotes
+    uint32_t verification_tag;
+    std::optional<uint32_t> init_tag;   // its Initiate Tag, when the quoted packet is an INIT
+};
+```
+
+The association ignores the message unless the quoted Verification Tag is the
+peer's or, for a quoted INIT (tag 0), the Initiate Tag is the one this
+association sent (ICMP6, 9260-10-5). Then:
+
+- Fragmentation Needed: `on_packet_too_big(destination, size, quoted, now)` (ICMP7).
+- Protocol Unreachable, and UDP Port Unreachable, which RFC 6951 §5.5 maps to
+  it: `on_unreachable(quoted, now)`. It closes the association as an ABORT
+  with the T bit would. For a quoted INIT it does so only in COOKIE_WAIT
+  (ICMP8, 9260-10-7, 9260-10-8).
+- Any other ICMP message is ignored.
 
 ### One pass of the event loop
 
@@ -494,8 +559,9 @@ struct Valid_Init {                 // a parsed INIT that passed validation
     uint32_t lifespan_increment_ms;
 };
 
-struct Init_Tags {                  // what an existing TCB puts in the INIT ACK and cookie
+struct Init_Reply {                 // what the INIT ACK and cookie carry beyond the INIT's own contents
     uint32_t local_tag, local_tsn, local_tie_tag, peer_tie_tag;
+    uint16_t out_streams, in_streams;   // our OS and MIS; init_ack caps the OS at the INIT's MIS (§3.3.3)
 };
 
 class Responder {
@@ -507,7 +573,7 @@ public:
 
     // The two halves of answer_init, for an association's INIT handler.
     std::variant<Valid_Init, Outbound_Packet> check_init(const SCTP_Packet&, const Inbound_Datagram&);
-    SCTP_Packet init_ack(const Valid_Init&, const Init_Tags&, Time now);
+    SCTP_Packet init_ack(const Valid_Init&, const Init_Reply&, Time now);
 
     std::optional<State_Cookie> open_cookie(const SCTP_Packet&, const Inbound_Datagram&);
     const std::vector<in_addr>& advertised() const;
@@ -519,10 +585,32 @@ private:
 };
 ```
 
-`answer_init` is `check_init`, then fresh tags, then `init_ack`. An association
-calls `check_init`, applies its own state's rules (§5.2.1, §5.2.2, §9.2), and
-then calls `init_ack` with its tags. That keeps today's order: an invalid INIT is
-refused before any state-dependent reply.
+`answer_init` is `check_init`, then fresh tags and our default stream counts,
+then `init_ack`. An association calls `check_init`, applies its own state's
+rules (§5.2.1, §5.2.2, §9.2), and then calls `init_ack` with its tags and the
+stream counts it already advertised: §5.2.2 copies the association's existing
+parameters into the INIT ACK and the cookie (9260-5.2.2-8). An invalid INIT is
+refused before any state-dependent reply, so it never changes an existing
+association (9260-3.3.2-9).
+
+`check_init` discards an INIT whose Initiate Tag is 0 (§3.3.2), and refuses one
+with 0 inbound or outbound streams, or with an a_rwnd below 1500, with an ABORT
+under its Initiate Tag (§3.3.2).
+
+### Addresses
+
+The stack is IPv4 only. `check_init`, and the INIT ACK handler for an INIT ACK,
+take the peer's addresses by §5.1.2:
+
+- With no address parameters, the peer's address is the packet's source (A).
+- A Host Name Address is refused with an ABORT carrying Unresolvable Address (B).
+- Otherwise the peer's addresses are the IPv4 addresses listed plus the
+  packet's source (C). IPv6 addresses are ignored, with no error indication,
+  as 9260-5.1.2-8 and -9 require of an endpoint that supports one family.
+
+Supported Address Types never causes an error. The INIT arrived over IPv4, so
+§5.1.2 counts IPv4 as supported whatever the parameter lists (9260-5.1.2-10,
+-11). The INIT and INIT ACK this stack sends list only IPv4 addresses.
 
 ---
 
@@ -547,7 +635,8 @@ public:
     bool receive(const SCTP_Packet&, const Inbound_Datagram&, Time now);
     void on_init(const SCTP_Packet&, const Inbound_Datagram&, Responder&, Time now);
     void on_timeout(Time now);
-    void on_packet_too_big(const sockaddr_in& destination, uint32_t size, uint32_t quoted_tag, Time now);
+    void on_packet_too_big(const sockaddr_in& destination, uint32_t size, const Quoted&, Time now);
+    void on_unreachable(const Quoted&, Time now);
     Sctp_Status shutdown(Time now);
     void abort(std::vector<uint8_t> reason, Time now);
     Sctp_Status change_heartbeat(const sockaddr_in&, bool enabled, std::optional<std::chrono::milliseconds>, Time now);
@@ -615,29 +704,49 @@ bool Association::receive(const SCTP_Packet& pkt, const Inbound_Datagram& in, Ti
         case Tag::OOTB: return false;
         case Tag::OK: break;
     }
-    paths_.record_arrival(in, now);
+    if (auto i = paths_.record_arrival(in, now)) sender_.reset_congestion(paths_, *i);   // a new source address (§7.2.5)
     on_arrival(now);                        // SHUTDOWN_SENT: clear errors, restart T2
-    for (const SCTP_Chunk& chunk : control_chunks(pkt)) {
+    open_reply(in);
+    for (const SCTP_Chunk& chunk : pkt.chunks) {    // in their order in the packet (§6.10)
         dispatch(chunk, in, now);
         advance(now);
         if (close_) return true;
     }
-    if (auto violation = receiver_.on_data(pkt, receives_data(), now)) return close(*violation), true;
+    receiver_.end_of_packet(now);           // the packet's one SACK decision (§6.2)
     report_unrecognized(in.unrecognized);
+    close_reply();                          // the replies leave in one packet (§12.4)
     advance(now);
     return true;
 }
 ```
 
 `dispatch` is a switch over the chunk type that calls the handler for it. A
-COOKIE ECHO is handled only as the first chunk, with `in.cookie`. `advance`
-runs after every chunk, so each chunk is handled in the state the previous one
-left behind, as today. For example, a SACK that drains the last outstanding
+COOKIE ECHO is handled only as the first chunk, with `in.cookie`. Every chunk,
+DATA included, is handled in its order in the packet (9260-6.10-6), and
+`advance` runs after each one, so each chunk is handled in the state the
+previous one left behind. For example, a SACK that drains the last outstanding
 DATA in SHUTDOWN_PENDING has already moved the association to SHUTDOWN_SENT by
-the time a SHUTDOWN bundled after it is handled. The DATA chunks are handed to
-`Receiver` together. Nothing in them sets a state fact, so one `advance` after
-them gives the same result as one after each. Every other input also ends with
-`advance(now)`.
+the time a SHUTDOWN bundled after it is handled, and DATA ahead of a SHUTDOWN
+is taken before the SHUTDOWN is. A DATA chunk only updates `Receiver`, and
+closes the association if it carries no user data (§6.2). Whether to SACK is
+decided once, after the last chunk: at most one SACK for each packet received
+(9260-6.2-10), and an immediate one for the association's first DATA
+(9260-5.1-18). Every other input also ends with `advance(now)`.
+
+`record_arrival` returns the index of a path whose local address changed: the
+one route change the stack can see. `Sender` then resets that path's
+congestion state to its initial values (9260-7.2.5-1, 9260-7.2.5.2-1).
+
+**One reply per packet.** While `receive` handles a packet, every control
+chunk a handler or an `advance` edge produces is added to one open reply
+packet, addressed to the packet's source, instead of becoming a packet of its
+own. `close_reply` puts that packet on `control_`. So the response to one
+packet is never more than one packet of control chunks (9260-12.4-2). A COOKIE
+ACK goes first in it (§5.1), and the SACK is added last, its Gap Ack Blocks cut
+to the room the PMTU leaves (§6.7). If the packet closes the association, the
+open reply is dropped, and the farewell is the only answer. Outside `receive`
+(timers, API calls), each control packet goes on `control_` on its own, to its
+own destination.
 
 `on_init` runs `on_arrival` but not `record_arrival`, as today for an INIT-led
 packet. It then takes the INIT rows of the [setup table](#association-setup).
@@ -648,8 +757,8 @@ packet. It then takes the INIT rows of the [setup table](#association-setup).
 
 Setup is ordinary association behaviour in `setup.cpp`. `Setup` holds what only
 matters while forming: the T1 deadline, init retransmits, stale cookie retries,
-the peer's cookie and reported parameters, the Cookie Preservative to send, and
-whether an INIT or COOKIE ECHO is due. Its packets are built by `poll_transmit`
+the peer's cookie and reported parameters, the time the COOKIE ECHO left, the
+Cookie Preservative to send, and whether an INIT or COOKIE ECHO is due. Its packets are built by `poll_transmit`
 when due, never queued, so reaching ESTABLISHED before one leaves means it
 simply never leaves.
 
@@ -657,8 +766,9 @@ simply never leaves.
 |---|---|---|
 | INIT, no TCB (§5.1) | `Responder::answer_init` | INIT ACK or a refusing ABORT, on `orphans` |
 | INIT in COOKIE_WAIT (§5.2.1) | `on_init` | INIT ACK with our own tag and TSN, to the primary |
-| INIT in COOKIE_ECHOED (§5.2.1) or ESTABLISHED and later (§5.2.2) | `on_init` | ABORT if the INIT lists a new address; otherwise tie-tags drawn on the first collision, INIT ACK (our own tag and TSN in COOKIE_ECHOED) |
+| INIT in COOKIE_ECHOED (§5.2.1) or ESTABLISHED and later (§5.2.2) | `on_init` | ABORT if the INIT lists a new address; otherwise tie-tags drawn on the first collision, INIT ACK (our own tag and TSN in COOKIE_ECHOED) carrying the association's stream counts (§5.2.2) |
 | INIT in SHUTDOWN_ACK_SENT (§9.2) | `on_init` | SHUTDOWN ACK |
+| INIT ACK in COOKIE_WAIT, a_rwnd below 1500 (§3.3.3) | INIT ACK handler | an ABORT under the INIT ACK's Initiate Tag; nothing recorded, so the state stays COOKIE_WAIT and T1 keeps running |
 | INIT ACK in COOKIE_WAIT | INIT ACK handler | records peer tag, TSN, rwnd, streams and addresses, and the cookie; `advance` moves to COOKIE_ECHOED with the COOKIE ECHO due. A refused INIT ACK closes with COMMUNICATION_LOST and an ABORT farewell |
 | COOKIE ECHO, invalid cookie | `route` | dropped |
 | COOKIE ECHO, no TCB, stale (§5.2.6) | `route` | Stale Cookie ERROR on `orphans` |
@@ -669,8 +779,8 @@ simply never leaves.
 | §5.2.4 C | COOKIE ECHO handler | dropped |
 | §5.2.4 D | COOKIE ECHO handler | if forming, the `established` fact. COOKIE ACK |
 | COOKIE ACK in COOKIE_ECHOED | COOKIE ACK handler | the `established` fact |
-| Stale Cookie ERROR in COOKIE_ECHOED (§5.2.6) | ERROR handler | clears the peer cookie and sets the Cookie Preservative; `advance` returns to COOKIE_WAIT with an INIT due. COMMUNICATION_LOST after `MAX_STALE_COOKIE_RETRIES` |
-| T1 expiry | `on_timeout` | the INIT or COOKIE ECHO is due again, or COMMUNICATION_LOST after Max.Init.Retransmits |
+| Stale Cookie ERROR in COOKIE_ECHOED (§5.2.6) | ERROR handler | clears the peer cookie and sets the Cookie Preservative to the RTT measured from the COOKIE ECHO to this ERROR plus 1 second (9260-5.2.6-3); `advance` returns to COOKIE_WAIT with an INIT due. COMMUNICATION_LOST after `MAX_STALE_COOKIE_RETRIES` |
+| T1 expiry | `on_timeout` | the INIT or COOKIE ECHO is due again, to the next of the peer's addresses (9260-5.1-14), or COMMUNICATION_LOST after Max.Init.Retransmits |
 | ABORT, other ERROR, HEARTBEAT, DATA, unrecognized chunks while forming | the ordinary handlers, through their gates | as today |
 | `sctp_shutdown` / `sctp_abort` while forming | `shutdown` / `abort` | closes silently; `abort` sends an ABORT if the peer's tag is known |
 
@@ -799,9 +909,9 @@ calls it explicitly at the point where the RFC ends the association:
 
 | Component | File | Owns | RFC |
 |---|---|---|---|
-| `Paths` | `paths.cpp` | the path vector, the primary index, the association error count, destination selection; per path: status, heartbeat, RTO, PLPMTUD, `record_arrival` | §6.3.1, §8.1–8.3 |
-| `Sender` | `sender.cpp` | the checks behind `submit`, outbound messages, SSNs, TSN assignment, outstanding map, acked retransmissions, peer rwnd, zero window probing, `Peer_Path::send`, fast retransmit and fast recovery, burst count, the ungated first retransmission | §6.1, §6.2.1, §6.3.2–6.3.3, §7.2.4 |
-| `Receiver` | `receiver.cpp` | cumulative TSN, out-of-order map, duplicate TSNs, delayed SACK timer, our rwnd, reassembly, inbound streams, held messages, ULP-unread count (last `on_read` plus bytes delivered since) | §6.2, §6.5–6.6, §6.9 |
+| `Paths` | `paths.cpp` | the path vector, the primary index, the association error count, destination selection (a timed-out retransmission takes the most divergent source and destination pair, §6.4.1); per path: status, heartbeat, RTO, PLPMTUD, `record_arrival` | §6.3.1, §8.1–8.3 |
+| `Sender` | `sender.cpp` | the checks behind `submit`, outbound messages, SSNs, TSN assignment, outstanding map, acked retransmissions, peer rwnd, zero window probing, `Peer_Path::send`, fast retransmit and fast recovery, burst count, the ungated first retransmission, at most 2^16 − 1 ordered messages of a stream in flight (§6.1) | §6.1, §6.2.1, §6.3.2–6.3.3, §7.2.4 |
+| `Receiver` | `receiver.cpp` | cumulative TSN, out-of-order map, duplicate TSNs, delayed SACK timer, the SACK's destination (where the last DATA came from, §6.7), our rwnd, reassembly, inbound streams, held messages, ULP-unread count (last `on_read` plus bytes delivered since) | §6.2, §6.5–6.6, §6.9 |
 | congestion | `congestion.cpp` | free functions over `Path_Congestion&`: `grow`, `on_fast_retransmit`, `on_t3`, `decay_idle`, `initial_cwnd` | §7 |
 | plpmtud | `plpmtud.cpp` | free functions over `Plpmtud&`, called only by `Paths` | §8, RFC 8899 |
 
@@ -815,8 +925,9 @@ argument. The one exception is `Sender`, which takes `Paths&` to write
 `Peer_Path::send`. The congestion and PLPMTUD functions take only their own
 struct, so the signature shows exactly what they can write.
 
-Control packets are built in the handler, at the moment the RFC says to send
-them, and appended to `control_` (see [Transmission](#transmission)).
+Control chunks are built in the handler, at the moment the RFC says to send
+them, and added to the open reply, or to `control_` outside `receive` (see
+[One reply per packet](#the-receive-pipeline) and [Transmission](#transmission)).
 
 SACK processing keeps today's order:
 
@@ -932,11 +1043,12 @@ void Association::on_sent(Time now);
 
 `poll_transmit` returns, in priority order:
 
-1. the head of `control_`: COOKIE ACK, SACK, HEARTBEAT, HEARTBEAT ACK, INIT ACK
-   for a collision, SHUTDOWN, SHUTDOWN ACK, ERROR and ABORT replies, each
+1. the head of `control_`: a received packet's reply (COOKIE ACK, SACK,
+   HEARTBEAT ACK, SHUTDOWN ACK, ERROR, ...), or a control packet made outside
+   `receive` (HEARTBEAT, SHUTDOWN on T2, INIT ACK for a collision). Each chunk is
    **built in its handler** with the SACK contents, destination and source as of
-   that moment, exactly as today's control queue holds them. Capped at
-   `MAX_QUEUED_CONTROL`, beyond which new control packets are dropped, as today.
+   that moment. `control_` is capped at `MAX_QUEUED_CONTROL` packets, beyond which
+   new ones are dropped.
 2. the INIT or COOKIE ECHO, built from `Setup` while forming and one is due.
 3. a retransmission. The first packet after T3 expiry or Fast Retransmit is
    **not limited by cwnd** (§7.2.4, today's ungated `schedule_pending_retransmission`).
@@ -1046,7 +1158,7 @@ and should not be written again.
 | `timers.cpp`: `handle_t2/t5_expiration`, `restart_t2` | `shutdown.cpp` |
 | `timers.cpp`: `record_data_sent`, `start_t3_if_stopped`, `restart_t3`, `schedule_pending_retransmission`, `handle_zero_window_probe_expiration` | `Sender` |
 | `timers.cpp`: heartbeat functions, `count_path_error`, `clear_path_errors`, `update_rto`, `record_heartbeat_sent` | `Paths` |
-| `plpmtud.cpp` | `association/plpmtud.cpp` (free functions, called by `Paths`); the lookup in `handle_icmp_ptb` / `run_icmp_errors` → `endpoint/inbound.cpp` |
+| `plpmtud.cpp` | `association/plpmtud.cpp` (free functions, called by `Paths`); the lookup in `handle_icmp_ptb` / `run_icmp_errors` → `endpoint/inbound.cpp`, the tag check → `on_packet_too_big` / `on_unreachable` |
 | `internal.hpp` path helpers (`primary`, `data_path`, `retransmission_path`, `reply_destination`, `amdcs`, ...) | `Paths` member functions |
 | `internal.hpp` flight helpers (`bytes_in_flight`, `cwnd_open`, `has_unacknowledged_data`), `initial_cwnd` | `Sender` / `congestion.cpp` |
 | `internal.hpp` `cookie_source`, `cookie_key` | `responder/` |
@@ -1076,7 +1188,9 @@ check that encoded a bug in the archive is changed together with the fix.
 `tests/rfc/known_failures.hpp` has two lists:
 
 - `baseline`: the requirements that failed in the archive. Copied over as is,
-  and an entry is removed once it passes.
+  and an entry is removed once it passes. Each has the step that fixes it in
+  [RFC requirements the archive failed](#rfc-requirements-the-archive-failed),
+  and that step is not finished while its entries still fail.
 - `pending`: the requirements whose step has not been reached yet, each tagged
   with that step. Filled in when the RFC suites return in step 11, and emptied
   step by step: a step is not finished while it still has pending entries.
@@ -1122,32 +1236,40 @@ does not fail the run.
 
 ### Phase 2: association setup, end to end
 
-6. **Responder** (`src/responder/`): `Time`, `Inbound_Datagram`,
-   `Valid_Init`, `Init_Tags`, then `Responder`:
+6. **Responder** (`src/responder/`): `Time`, `Inbound_Datagram`, `Quoted`,
+   `Valid_Init`, `Init_Reply`, then `Responder`:
    `configure`, `check_init`, `init_ack`, `answer_init`, `open_cookie`.
    - `check_init` silently discards an INIT whose Initiate Tag is 0 (§3.3.2).
      The archive answered it with an ABORT: see
-     [Fixes to the archive](#decisions).
+     [RFC requirements the archive failed](#rfc-requirements-the-archive-failed).
    - `init_ack` offers an OS no larger than the INIT's MIS (§3.3.3)
-     [9260-3.3.3-11]: the smaller of `LOCAL_OUT_STREAMS` and the INIT's MIS.
+     [9260-3.3.3-11]: the smaller of the OS in `Init_Reply` and the INIT's MIS.
      The archive always offered `LOCAL_OUT_STREAMS`. The same count goes to
      `Cookie_Auth::generate`, so the cookie agrees with the INIT ACK.
+   - `Init_Reply` carries the stream counts, so `build_init_ack` takes them
+     instead of `LOCAL_OUT_STREAMS`.
+   - Fixes 9260-3.3.2-9 and 9260-5.2.2-8, with the address rules of §5.1.2.
    - New unit tests: INIT validation, the OS capped at the INIT's MIS, cookie
      round trip, staleness at a given `now`. `fuzz_state_cookie` is pointed at `open_cookie`.
 7. **Congestion and paths** (`src/association/`): `congestion.cpp`, and the
    core of `Paths`: the path vector, primary index, `find`, `set_primary`,
    RTO (§6.3.1), path status, `count_error`, destination selection,
    `record_arrival`. Heartbeats and PLPMTUD come in step 14.
+   - Fixes 9260-6.4.1-2, 9260-7.2.5-1 and 9260-7.2.5.2-1.
    - New unit tests for both, with no association involved.
 8. **Association skeleton:** both constructors, `check_tag` (§8.5.1), the
    receive pipeline and `dispatch`, `advance`, `close`, `control_`,
    `poll_transmit` and `on_sent` for control packets, `next_deadline` and
    `on_timeout`, the take methods, ABORT and ERROR handling (§3.3.7, §3.3.10),
    reporting unrecognized chunks and parameters, and `Association::abort`.
+   - Fixes 9260-6.10-6 (chunks in order), 9260-12.4-2 (one reply per packet)
+     and 9260-9.1-7 (an ABORT's causes reach the ULP).
 9. **Setup** (`setup.cpp`): every row of the
    [setup table](#association-setup) that does not need the endpoint, T1, and
    the INIT and COOKIE ECHO built by `poll_transmit`.
-   - The INIT asks for `Initiate::out_streams`. COMMUNICATION_UP and RESTART
+   - Fixes 9260-3.3.3-9, 9260-5.1-14 and 9260-5.2.6-3.
+   - The INIT asks for `Initiate::out_streams`, so `build_init` takes the
+     stream counts too. COMMUNICATION_UP and RESTART
      carry the address list and negotiated stream counts, with the
      `Notification` fields that needs (see `on_established` in
      [State and closing](#state-and-closing)).
@@ -1162,6 +1284,7 @@ does not fail the run.
    `event_loop.cpp` and `api.cpp`. `submit` returns an error until step 13.
    - `sctp_associate` takes the outbound stream count and passes it in
      `Initiate`.
+   - Fixes 9260-8.4-1.
 11. **Test access.** One `SCTP_Socket_Test_Access` for the new internals, in
     `tests/test_access.hpp`, replacing the per-file copies. Rebuild
     `tests/rfc/rfc_harness.hpp` on it: packets go in through `route` with an
@@ -1179,18 +1302,21 @@ does not fail the run.
 12. **Receiver** (`receiver.cpp`): DATA (§6.2), SACK generation and delayed
     SACK, our rwnd, `on_read`, reassembly (§6.9) into whole messages, partial
     delivery when out of buffer and PARTIAL_DELIVERY_ABORTED, inbound streams
-    (§6.5, §6.6). Each SACK is built in its handler and put on `control_`.
+    (§6.5, §6.6). Each SACK is built in its handler and added to the reply.
+    - Fixes 9260-5.1-18, 9260-6.2-17, 9260-6.7-2, 9260-6.7-6 and 9260-6.7-7.
     - Brings back `tests/integration/reorder.cpp`.
 13. **Sender** (`sender.cpp`): `submit`, SSNs, TSN assignment, tiers 3 and 4
     of `poll_transmit`, the packet in hand, `process_sack` and `after_ack`,
     T3, fast retransmit and fast recovery, Max.Burst, zero window probing,
     the ungated first retransmission.
+    - Fixes 9260-6.1-23.
     - Brings back `tests/integration/retransmission.cpp`,
       `tests/integration/reliability.cpp` and
       `tests/integration/fragmentation.cpp`.
 14. **Heartbeats and PLPMTUD:** heartbeats in `Paths` (§8.3), path failure
-    and confirmation, `change_heartbeat`, `request_heartbeat`; `plpmtud.cpp`
-    and `on_packet_too_big`.
+    and confirmation, `change_heartbeat`, `request_heartbeat`; `plpmtud.cpp`,
+    `on_packet_too_big` and `on_unreachable`.
+    - Fixes 9260-10-5, 9260-10-7, 9260-10-8, 6951-5.5-3 and 6951-5.5-4.
     - Brings back `tests/protocol/heartbeat.cpp`,
       `tests/protocol/encapsulation.cpp` and `tests/protocol/pmtu.cpp`.
 15. **Shutdown** (`shutdown.cpp`): `Association::shutdown`, the SHUTDOWN
@@ -1204,8 +1330,7 @@ does not fail the run.
 
 ### Phase 4: finish
 
-16. **Check.** `pending` is empty and `baseline` lists nothing that the
-    archive passed. `make asan`, `make tsan` and `make fuzz` run clean.
+16. **Check.** `pending` and `baseline` are both empty. `make asan`, `make tsan` and `make fuzz` run clean.
     Review the [invariants](#invariants).
 17. **Docs.** Write the developer docs under `docs/devs/` for the new layout,
     and fold this spec into them.
@@ -1217,8 +1342,8 @@ does not fail the run.
 ## Testing
 
 The archived integration, interop and `tests/rfc/` tests go through the public
-API or the wire, so once ported they show the new stack behaves as the old
-one did on the wire. The white-box tests reach internals only through
+API or the wire, so once ported they show the new stack meets RFC 9260 on the
+wire, and behaves as the archive did wherever the archive met it. The white-box tests reach internals only through
 `tests/test_access.hpp` (step 11).
 
 - Unit tests cover the leaf modules (steps 2–7) without an association.
@@ -1332,13 +1457,34 @@ what a single peer sees:
   order, but notifications from different associations in the same pass can
   arrive in a different order from today.
 
-**Fixes to the archive**, where it broke RFC 9260. Each changes what a peer
-sees. The requirement leaves `baseline` once it passes, and an archived test
-that checked the old behaviour changes with the fix:
+### RFC requirements the archive failed
 
-- **INIT with Initiate Tag 0.** The archive answered with an ABORT carrying
-  Invalid Mandatory Parameter (`archive/src/socket/handlers.cpp`, `handle_init`).
-  §3.3.2: "the receiver MUST silently discard the packet." An INIT with 0
-  inbound or outbound streams still gets an ABORT, as §3.3.2 says it SHOULD.
-  Requirement `9260-3.3.2-7` already checks the RFC behaviour and is in
-  `baseline`.
+Each of these changes what a peer sees. Its entry leaves `baseline` once it
+passes, and an archived test that checked the old behaviour changes with the
+fix. "Done" means the code already in the tree satisfies it, and the test that
+shows it returns in step 11.
+
+| Requirement | What RFC 9260 asks | Fix | Step |
+|---|---|---|---|
+| 9260-3.3.2-7 | an INIT with Initiate Tag 0 is silently discarded | `check_init` discards it; the archive answered with an ABORT | 6 |
+| 9260-3.3.2-9 | an INIT with a_rwnd below 1500 is discarded, answered with an ABORT, and changes no association | `check_init` refuses it before any state rule runs | 6 |
+| 9260-3.3.3-9 | the same for an INIT ACK | the INIT ACK handler sends the ABORT and records nothing | 9 |
+| 9260-3.3.3-11 | the INIT ACK's OS is not above the INIT's MIS | `init_ack` caps it, and the cookie gets the same count | 6 |
+| 9260-3.3.5-2, 9260-8.3-6 | Heartbeat Info carries the send time and the destination | `heartbeat_chunk_value` has both; `Paths` fills them | done (4), 14 |
+| 9260-8.3-8 | a HEARTBEAT ACK echoes every TLV of the HEARTBEAT | `peer_heartbeat_chunk_value` keeps the whole chunk value | done (4) |
+| 9260-5.1-14 | INIT and COOKIE ECHO retransmissions use all the peer's addresses | T1 moves them to the next address | 9 |
+| 9260-5.1-18 | the association's first DATA is SACKed at once | `Receiver::end_of_packet` | 12 |
+| 9260-5.2.2-8 | a colliding INIT's INIT ACK and cookie copy the association's parameters | `Init_Reply` carries its stream counts | 6, 9 |
+| 9260-5.2.6-3 | the Cookie Preservative is the measured RTT plus at most 1 s | `Setup` times the COOKIE ECHO and asks for RTT + 1 s | 9 |
+| 9260-6.1-23 | at most 2^16 − 1 ordered messages of a stream in flight | `Sender` holds the next one back | 13 |
+| 9260-6.2-17, 9260-6.7-6, 9260-6.7-7 | one SACK, Gap Ack Blocks from the lowest TSN, cut to the PMTU | the SACK goes last in the reply, sized by `wire/` | 12 |
+| 9260-6.4.1-2 | a timed-out retransmission takes the most divergent source and destination pair | `Paths::retransmission_path` | 7 |
+| 9260-6.7-2 | the SACK goes to where the last DATA came from | `Receiver` keeps that address | 12 |
+| 9260-6.10-6 | chunks are processed in their order in the packet | the receive pipeline dispatches every chunk, DATA included, in order | 8 |
+| 9260-6.10-7 | a partial chunk is dropped, not the chunks before it | `deserialize_sctp_packet` | done (2) |
+| 9260-7.2.5-1, 9260-7.2.5.2-1 | congestion control starts over after a route change | a new local address for a path resets its congestion state | 7 |
+| 9260-8.4-1 | an OOTB packet to or from a non-unicast address is discarded | `answer_ootb` rule 1 | 10 |
+| 9260-9.1-7 | an ABORT's Upper Layer Abort Reason reaches the ULP | `Close::causes` on the COMMUNICATION_LOST notification | 8 |
+| 9260-10-5 | the tag an ICMP message quotes is checked | `on_packet_too_big` and `on_unreachable` check `Quoted` | 14 |
+| 9260-10-7, 9260-10-8, 6951-5.5-3, 6951-5.5-4 | Protocol Unreachable, and UDP Port Unreachable mapped to it, abort the association | `on_unreachable` | 14 |
+| 9260-12.4-2 | the reply to one packet is at most one packet of control chunks | one open reply per received packet | 8 |
