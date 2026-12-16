@@ -22,6 +22,9 @@ namespace {
         uint32_t tag,
         uint32_t initiate_tag,
         uint32_t initial_tsn,
+        uint32_t a_rwnd,
+        uint16_t out_streams,
+        uint16_t in_streams,
         init_parameters parameters
     ) {
         return build_packet(
@@ -29,7 +32,7 @@ namespace {
             des_port, 
             tag, 
             type,
-            init_chunk_value{initiate_tag, RWND, LOCAL_OUT_STREAMS, LOCAL_MAX_IN_STREAMS, initial_tsn, std::move(parameters)}
+            init_chunk_value{initiate_tag, a_rwnd, out_streams, in_streams, initial_tsn, std::move(parameters)}
         );
     }
 
@@ -51,6 +54,9 @@ SCTP_Packet build_init(
     uint16_t des_port,
     uint32_t initiate_tag,
     uint32_t initial_tsn,
+    uint32_t a_rwnd,
+    uint16_t out_streams,
+    uint16_t in_streams,
     uint32_t cookie_preservative_ms,
     const std::vector<in_addr>& addresses
 ) {
@@ -59,7 +65,7 @@ SCTP_Packet build_init(
     if (cookie_preservative_ms != 0) {
         parameters.cookie_preservative_ms = cookie_preservative_ms;
     }
-    return init_packet(INIT, src_port, des_port, 0, initiate_tag, initial_tsn, std::move(parameters));
+    return init_packet(INIT, src_port, des_port, 0, initiate_tag, initial_tsn, a_rwnd, out_streams, in_streams, std::move(parameters));
 }
 
 SCTP_Packet build_init_ack(
@@ -68,6 +74,9 @@ SCTP_Packet build_init_ack(
     uint32_t peer_tag,
     uint32_t initiate_tag,
     uint32_t initial_tsn,
+    uint32_t a_rwnd,
+    uint16_t out_streams,
+    uint16_t in_streams,
     const std::vector<uint8_t>& cookie,
     const std::vector<std::vector<uint8_t>>& unrecognized,
     const std::vector<in_addr>& addresses
@@ -76,7 +85,7 @@ SCTP_Packet build_init_ack(
     parameters.state_cookie = cookie;
     parameters.ipv4_addresses = host_order(addresses);
     parameters.unrecognized_parameters = unrecognized;
-    return init_packet(INIT_ACK, src_port, des_port, peer_tag, initiate_tag, initial_tsn, std::move(parameters));
+    return init_packet(INIT_ACK, src_port, des_port, peer_tag, initiate_tag, initial_tsn, a_rwnd, out_streams, in_streams, std::move(parameters));
 }
 
 SCTP_Packet build_data(

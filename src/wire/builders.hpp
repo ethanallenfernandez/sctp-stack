@@ -24,6 +24,9 @@ SCTP_Packet build_init(
     uint16_t des_port, 
     uint32_t initiate_tag, 
     uint32_t initial_tsn,
+    uint32_t a_rwnd,
+    uint16_t out_streams,
+    uint16_t in_streams,
     uint32_t cookie_preservative_ms = 0, 
     const std::vector<in_addr>& addresses = {}
 );
@@ -34,6 +37,9 @@ SCTP_Packet build_init_ack(
     uint32_t peer_tag, 
     uint32_t initiate_tag, 
     uint32_t initial_tsn,
+    uint32_t a_rwnd,
+    uint16_t out_streams,
+    uint16_t in_streams,
     const std::vector<uint8_t>& cookie, 
     const std::vector<std::vector<uint8_t>>& unrecognized = {},
     const std::vector<in_addr>& addresses = {}

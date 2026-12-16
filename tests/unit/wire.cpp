@@ -557,14 +557,18 @@ static void test_init_parameters() {
 
     std::printf("INIT and INIT ACK parameters encoded:\n");
     in_addr ten{htonl(0x0A000001)};
-    std::vector<uint8_t> w = serialize_sctp_packet(build_init_ack(1, 2, 3, 4, 5, {0xAA, 0xBB}, {reported}, {ten}));
+    std::vector<uint8_t> w = serialize_sctp_packet(build_init_ack(1, 2, 3, 4, 5, 0x00012345, 7, 9, {0xAA, 0xBB}, {reported}, {ten}));
+    check(bytes_at(w, 12 + 4, {0, 0, 0, 4, 0x00, 0x01, 0x23, 0x45, 0, 7, 0, 9, 0, 0, 0, 5}),
+          "INIT ACK: Initiate Tag, then the a_rwnd, OS, MIS and Initial TSN given");
     check(bytes_at(w, 12 + 4 + 16, {
               0x00, 0x07, 0x00, 0x06, 0xAA, 0xBB, 0, 0,
               0x00, 0x05, 0x00, 0x08, 0x0A, 0, 0, 1,
               0x00, 0x08, 0x00, 0x0C, 0xC0, 0x01, 0x00, 0x08, 1, 2, 3, 4,
           }) && w.size() == 12 + 4 + 16 + 28,
           "INIT ACK: State Cookie, IPv4 Address, Unrecognized Parameter, each padded");
-    w = serialize_sctp_packet(build_init(1, 2, 3, 4, 1000, {ten}));
+    w = serialize_sctp_packet(build_init(1, 2, 3, 4, 0x00010000, 11, 13, 1000, {ten}));
+    check(bytes_at(w, 4, {0, 0, 0, 0}) && bytes_at(w, 12 + 4, {0, 0, 0, 3, 0x00, 0x01, 0x00, 0x00, 0, 11, 0, 13, 0, 0, 0, 4}),
+          "INIT: tag 0, then Initiate Tag, and the a_rwnd, OS, MIS and Initial TSN given");
     check(bytes_at(w, 12 + 4 + 16, {0x00, 0x05, 0x00, 0x08, 0x0A, 0, 0, 1, 0x00, 0x09, 0x00, 0x08, 0, 0, 0x03, 0xE8}),
           "INIT: IPv4 Address, then Cookie Preservative");
 }
